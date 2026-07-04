@@ -24,9 +24,26 @@ async def test_cloudflare_by_content():
 
 
 @pytest.mark.asyncio
+async def test_cloudflare_by_captcha_title():
+    assert await is_cloudflare_challenge(
+        FakePage(title="Captcha Challenge - TruePeopleSearch.com",
+                 content="<h1>ok</h1>")) is True
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_by_url_token():
+    # The real search form is embedded in the DOM, but the URL token gives the
+    # challenge away even when the form selector is present.
+    assert await is_cloudflare_challenge(FakePage(
+        title="TruePeopleSearch", content="<input id='StreetAddress'>",
+        url="https://www.truepeoplesearch.com/?__cf_chl_rt_tk=5p2DAX_g7Q")) is True
+
+
+@pytest.mark.asyncio
 async def test_cloudflare_negative():
     assert await is_cloudflare_challenge(
-        FakePage(title="TruePeopleSearch", content="<h1>Results</h1>")) is False
+        FakePage(title="TruePeopleSearch", content="<h1>Results</h1>",
+                 url="https://www.truepeoplesearch.com/")) is False
 
 
 @pytest.mark.asyncio

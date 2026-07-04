@@ -15,12 +15,14 @@ class FakePage:
     ``json_ld`` block texts (returned by ``evaluate``).
     """
 
-    def __init__(self, title="", content="", json_ld=None, raise_on=None):
+    def __init__(self, title="", content="", json_ld=None, raise_on=None, url=""):
         self._title = title
         self._content = content
         self._json_ld = json_ld if json_ld is not None else []
         # Set of method names that should raise, to exercise error paths.
         self._raise_on = raise_on or set()
+        # Playwright exposes the current URL as a sync property; mirror that.
+        self.url = url
 
     async def title(self):
         if "title" in self._raise_on:

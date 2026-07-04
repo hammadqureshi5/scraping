@@ -13,17 +13,20 @@ See README.md for the full flag reference and examples.
 
 import argparse
 import asyncio
+import getpass
 import logging
 import os
 import random
 import sys
 import threading
+from dataclasses import replace
 
 from playwright.async_api import async_playwright
 
 from web_crawler import chrome, vpn
 from web_crawler.browser_search import is_blocked, log_public_ip, search_property
 from web_crawler.config import load_settings
+from web_crawler.proxy_auth import start_proxy_relay
 from web_crawler.records import (
     STATUS_FAILED, STATUS_LOW_CONFIDENCE, STATUS_NOT_FOUND, STATUS_SUCCESS,
     display_record, make_status_record,
@@ -116,7 +119,8 @@ def parse_args(argv=None):
     p.add_argument("--user-data-dir", help="Chrome user-data dir (auto-detected if omitted)")
     p.add_argument("--profile", help="Chrome profile directory name (e.g. 'Profile 11')")
     p.add_argument("--cdp-port", type=int, help="Chrome remote debugging port")
-    p.add_argument("--proxy", help="Proxy as host:port (Chrome --proxy-server; no inline creds)")
+    p.add_argument("--proxy", help="Proxy as host:port, or user:pass@host:port for authenticated proxies")
+    p.add_argument("--proxy-auth", help="Proxy credentials as user:pass (alternative to embedding them in --proxy)")
 
     # VPN
     p.add_argument("--set-baseline", action="store_true",
@@ -131,6 +135,30 @@ def parse_args(argv=None):
                    help="Regenerate results.xlsx from results.csv and exit")
 
     return p.parse_args(argv)
+
+
+def prompt_proxy_credentials(settings):
+    """Interactively ask for the proxy username/password once, just before the
+    run starts. Only called for the CLI (not the GUI) and only when a proxy
+    host is configured without credentials. Returns a (possibly updated) copy of
+    *settings*; a blank username leaves it credential-free.
+
+    These proxies answer an unauthenticated CONNECT with 402 (not a 407
+    challenge), so Chrome can't pop its own sign-in dialog — we collect the
+    credentials here and inject them via the local relay (see proxy_auth.py)."""
+    if not settings.proxy_server or settings.proxy_username:
+        return settings
+    print(f"\nProxy {settings.proxy_server} needs credentials to authenticate.")
+    try:
+        user = input("  Proxy username (blank = no auth): ").strip()
+        if not user:
+            print("  No username entered — continuing without proxy auth.\n")
+            return settings
+        password = getpass.getpass("  Proxy password (hidden): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("  Skipped credential prompt — continuing without proxy auth.\n")
+        return settings
+    return replace(settings, proxy_username=user, proxy_password=password)
 
 
 def _select_rows(rows, settings):
@@ -187,7 +215,19 @@ async def _run(settings, control=None):
         logger.info("[INIT] Nothing left to process — all selected rows are already done.")
         return
 
-    chrome.launch_chrome_with_profile(settings)
+    # Authenticated proxy: Chrome's --proxy-server can't carry credentials, so
+    # start a localhost relay that injects them and point Chrome at the relay.
+    proxy_relay = None
+    launch_settings = settings
+    if settings.proxy_server and settings.proxy_username:
+        proxy_relay = await start_proxy_relay(
+            settings.proxy_server, settings.proxy_username, settings.proxy_password)
+        launch_settings = replace(settings, proxy_server=proxy_relay.address,
+                                  proxy_username="", proxy_password="")
+        logger.info(f"[PROXY] Authenticating to {settings.proxy_server} via local relay "
+                    f"{proxy_relay.address}")
+
+    chrome.launch_chrome_with_profile(launch_settings)
     results, failed, not_found = [], [], []
 
     async with async_playwright() as pw:
@@ -299,6 +339,10 @@ async def _run(settings, control=None):
         # Do NOT close the browser — it's the user's personal Chrome.
         logger.info("[CLEANUP] Disconnecting from Chrome (browser stays open)")
 
+    if proxy_relay is not None:
+        await proxy_relay.aclose()
+        logger.info("[CLEANUP] Local proxy relay stopped")
+
     # Export xlsx from the crash-safe CSV.
     _export(settings)
 
@@ -354,8 +398,13 @@ def main(argv=None):
         vpn.set_baseline_interactive(settings)
         return
 
+    # Ask for proxy credentials once at startup (host comes from --proxy). No-op
+    # if creds were already supplied (embedded in --proxy, --proxy-auth, or env).
+    settings = prompt_proxy_credentials(settings)
+
     if settings.proxy_server:
-        logger.info(f"[INIT] IP rotation via proxy: {settings.proxy_server}")
+        auth_note = " (authenticated)" if settings.proxy_username else ""
+        logger.info(f"[INIT] IP rotation via proxy: {settings.proxy_server}{auth_note}")
     else:
         logger.info("[INIT] No proxy configured — running on your direct/VPN IP")
 

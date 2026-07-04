@@ -255,12 +255,14 @@ def launch_chrome_with_profile(settings):
     ]
 
     # Route through a proxy if configured. Chrome's --proxy-server takes only
-    # host:port (no inline credentials) — use the provider's IP-whitelist auth.
+    # host:port (no inline credentials); when the proxy needs username/password
+    # auth, those creds are supplied separately over CDP (see proxy_auth.py).
     if settings.proxy_server:
         chrome_args_list.append(f'--proxy-server={settings.proxy_server}')
         if settings.proxy_bypass:
             chrome_args_list.append(f'--proxy-bypass-list={settings.proxy_bypass}')
-        logger.info(f"[CHROME] Using proxy: {settings.proxy_server}")
+        auth_note = " (auth via CDP)" if settings.proxy_username else ""
+        logger.info(f"[CHROME] Using proxy: {settings.proxy_server}{auth_note}")
     else:
         logger.info("[CHROME] No proxy configured — using your direct connection")
 

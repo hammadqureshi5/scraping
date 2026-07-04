@@ -43,13 +43,27 @@ NO_RESULTS_MARKERS = (
 
 
 async def is_cloudflare_challenge(page) -> bool:
-    """Check if the current page is a Cloudflare challenge/block page."""
+    """Check if the current page is a Cloudflare challenge/block page.
+
+    Detects both the classic interstitials ("Just a moment", "Checking your
+    browser") and the interactive CAPTCHA challenge truepeoplesearch serves to
+    flagged (e.g. datacenter-proxy) IPs, whose title is "Captcha Challenge" and
+    whose URL carries a Cloudflare challenge token (``__cf_chl_rt_tk=…``). That
+    CAPTCHA page embeds the real search form in the DOM, so a form-selector
+    check alone is NOT enough to tell it apart — the URL token / title are."""
     try:
+        # URL challenge token is the most reliable signal: it's present even
+        # when the page embeds the normal form behind the challenge overlay.
+        url = (getattr(page, "url", "") or "").lower()
+        if "__cf_chl" in url or "cf_chl_rt_tk" in url:
+            return True
         title = (await page.title()).lower()
         content = (await page.content())[:3000].lower()
         if "just a moment" in title:
             return True
         if "attention required" in title:
+            return True
+        if "captcha challenge" in title or "captcha" in title:
             return True
         if "cf-challenge-running" in content or "challenge-form" in content:
             return True
@@ -122,16 +136,39 @@ async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
 
 
 async def log_public_ip(page, proxy_server: str = "") -> str | None:
-    """Fetch and log the current outbound public IP via the browser context, so
-    you can confirm the proxy (if configured) is actually taking effect."""
+    """Fetch and log the current outbound public IP, so you can confirm the
+    proxy (if configured) is actually taking effect.
+
+    IMPORTANT: this navigates the *page* (``page.goto``) rather than using
+    ``page.request`` — Playwright's ``page.request`` is a Node-side HTTP client
+    that bypasses Chrome's ``--proxy-server``, so it always reports the direct
+    IP and gives a false reading. A real navigation goes through Chrome's
+    network stack, which is the same path the scrape uses, so the IP it reports
+    is the one the target site actually sees.
+    """
+    import json
+
     try:
-        resp = await page.request.get("https://api.ipify.org?format=json", timeout=10000)
-        ip = (await resp.json()).get("ip")
+        await page.goto("https://api.ipify.org?format=json",
+                        wait_until="domcontentloaded", timeout=15000)
+        body = (await page.inner_text("body")).strip()
+        try:
+            ip = json.loads(body).get("ip")
+        except (ValueError, AttributeError):
+            ip = body or None  # plain-text fallback
         tag = f"via proxy {proxy_server}" if proxy_server else "direct connection"
         logger.info(f"[IP] Outbound IP: {ip} ({tag})")
         return ip
     except Exception as e:
-        logger.warning(f"[IP] Could not determine outbound IP: {e}")
+        # With a proxy configured, a navigation failure here usually means the
+        # proxy itself is unreachable/unauthorized — surface that clearly.
+        if proxy_server:
+            logger.warning(
+                f"[IP] Could not reach IP check through proxy {proxy_server} — "
+                f"the proxy may be down or your IP is not whitelisted: {e}"
+            )
+        else:
+            logger.warning(f"[IP] Could not determine outbound IP: {e}")
         return None
 
 
@@ -176,20 +213,51 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning("[SEARCH] Page is blocked (403/Forbidden)")
         return None
 
-    # Step 4: Click the Address search tab
+    # Step 4: Switch to the Address search type.
+    #
+    # The homepage toggles search type via the site's own JS function
+    # ``clickSearchTypeButton('address')`` wired to the Address button's
+    # onclick. That button can be reported "not visible" by Playwright (it sits
+    # in a layout where the visibility heuristic fails), so a plain .click()
+    # times out and the form is left in Name mode — which makes the search fail
+    # with "Street address ... is required". We therefore (1) prefer the
+    # onclick-based selector with a forced click, then (2) fall back to calling
+    # the site's function directly, and only proceed once the street field is
+    # actually present.
+    address_active = False
     try:
-        address_tab = page.locator(
-            '#searchAddress-tab, '
-            'a:has-text("Address"), '
-            'button:has-text("Address"), '
-            '[data-tab="address"], '
-            'li:has-text("Address") a'
+        address_btn = page.locator(
+            'button[onclick*="clickSearchTypeButton(\'address\')"], '
+            '#searchAddress-tab, [data-tab="address"], '
+            'a:has-text("Address"), button:has-text("Address")'
         ).first
-        await address_tab.click(timeout=el_timeout)
-        await wait_for_any(page, '#StreetAddress, input[name="StreetAddress"]', timeout=el_timeout)
-        logger.info("[SEARCH] Clicked Address tab")
+        # force=True bypasses the visibility/stability checks that were timing out.
+        await address_btn.click(timeout=el_timeout, force=True)
+        address_active = await wait_for_any(
+            page, '#StreetAddress, input[name="StreetAddress"]', timeout=el_timeout
+        )
+        if address_active:
+            logger.info("[SEARCH] Switched to Address search (button click)")
     except Exception as e:
-        logger.warning(f"[SEARCH] Could not click address tab (may already be active): {e}")
+        logger.debug(f"[SEARCH] Address button click did not take: {e}")
+
+    if not address_active:
+        # Fallback: invoke the site's own toggle function directly.
+        try:
+            await page.evaluate("clickSearchTypeButton('address')")
+            address_active = await wait_for_any(
+                page, '#StreetAddress, input[name="StreetAddress"]', timeout=el_timeout
+            )
+            if address_active:
+                logger.info("[SEARCH] Switched to Address search (JS fallback)")
+        except Exception as e:
+            logger.debug(f"[SEARCH] JS address-toggle fallback failed: {e}")
+
+    if not address_active:
+        logger.warning(
+            "[SEARCH] Could not confirm Address search mode — the street field "
+            "is not present; the search may fail or run in the wrong mode."
+        )
 
     # Step 5: Fill in the address fields
     try:

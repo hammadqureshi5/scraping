@@ -15,6 +15,7 @@ Environment variables use the ``WEB_CRAWLER_`` prefix, e.g.
 import os
 from dataclasses import dataclass, field, fields, replace
 from typing import Optional
+from urllib.parse import urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Project root is the directory that contains the package.
@@ -78,8 +79,14 @@ class Settings:
     cdp_port: int = 9222
 
     # ── Proxy ───────────────────────────────────────────────
-    # host:port only — Chrome's --proxy-server does not accept inline creds.
+    # proxy_server is host:port only — Chrome's --proxy-server cannot carry
+    # credentials. When the proxy needs username/password auth, the creds live
+    # in proxy_username/proxy_password and are supplied at the CDP layer
+    # (see web_crawler.proxy_auth). load_settings() splits a combined
+    # "user:pass@host:port" --proxy value into these three fields for you.
     proxy_server: str = ""
+    proxy_username: str = ""
+    proxy_password: str = ""
     proxy_bypass: str = "localhost,127.0.0.1"
 
     # ── Result matching ─────────────────────────────────────
@@ -129,6 +136,8 @@ _ENV_MAP = {
     "profile_dir": ("WEB_CRAWLER_PROFILE", str),
     "cdp_port": ("WEB_CRAWLER_CDP_PORT", int),
     "proxy_server": ("WEB_CRAWLER_PROXY_SERVER", str),
+    "proxy_username": ("WEB_CRAWLER_PROXY_USERNAME", str),
+    "proxy_password": ("WEB_CRAWLER_PROXY_PASSWORD", str),
     "proxy_bypass": ("WEB_CRAWLER_PROXY_BYPASS", str),
     "min_match_score": ("WEB_CRAWLER_MIN_MATCH_SCORE", float),
     "max_retries": ("WEB_CRAWLER_MAX_RETRIES", int),
@@ -153,6 +162,60 @@ _CLI_MAP = {
 }
 
 _FIELD_NAMES = {f.name for f in fields(Settings)}
+
+
+def parse_proxy(raw: str):
+    """Pure: split a proxy string into ``(server, username, password)``.
+
+    Chrome's ``--proxy-server`` wants a bare ``host:port`` (default scheme
+    ``http``); credentials, if any, are returned separately to be supplied over
+    CDP. Accepts every shape we see in the wild::
+
+        "host:port"                      -> ("host:port", "",     "")
+        "user:pass@host:port"            -> ("host:port", "user", "pass")
+        "http://user:pass@host:port"     -> ("host:port", "user", "pass")
+        "http://host:port"               -> ("host:port", "",     "")
+        "host:port:user:pass"            -> ("host:port", "user", "pass")
+
+    Empty/falsy input returns ``("", "", "")``. The scheme is always dropped.
+    """
+    if not raw or not raw.strip():
+        return "", "", ""
+    raw = raw.strip()
+    # Provider list format: host:port:user:pass (no scheme, no '@'). Recognised
+    # by a numeric 2nd field and 4+ colon-separated parts (password may contain
+    # colons, so it takes the remainder).
+    if "://" not in raw and "@" not in raw:
+        parts = raw.split(":")
+        if len(parts) >= 4 and parts[1].isdigit():
+            return f"{parts[0]}:{parts[1]}", parts[2], ":".join(parts[3:])
+    # urlparse only populates userinfo/host/port when a scheme is present.
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    username = parsed.username or ""
+    password = parsed.password or ""
+    host = parsed.hostname or ""
+    server = f"{host}:{parsed.port}" if parsed.port else host
+    return server, username, password
+
+
+def _normalize_proxy(settings: Settings, proxy_auth: Optional[str]) -> Settings:
+    """Fold a combined ``--proxy`` value (and optional ``--proxy-auth``) into the
+    three proxy fields. Credentials already set explicitly (env / fields) are
+    not overwritten; an explicit ``--proxy-auth`` 'user:pass' wins over creds
+    embedded in the proxy URL."""
+    server, user, pw = parse_proxy(settings.proxy_server)
+    if proxy_auth and ":" in proxy_auth:
+        u, _, p = proxy_auth.partition(":")
+        user, pw = u, p
+
+    updates = {}
+    if server != settings.proxy_server:
+        updates["proxy_server"] = server
+    if user and not settings.proxy_username:
+        updates["proxy_username"] = user
+    if pw and not settings.proxy_password:
+        updates["proxy_password"] = pw
+    return replace(settings, **updates) if updates else settings
 
 
 def _apply_env(settings: Settings) -> Settings:
@@ -181,7 +244,7 @@ def load_settings(args=None) -> Settings:
     settings = _apply_env(Settings())
 
     if args is None:
-        return settings
+        return _normalize_proxy(settings, None)
 
     get = (args.get if isinstance(args, dict) else lambda k, d=None: getattr(args, k, d))
 
@@ -200,4 +263,7 @@ def load_settings(args=None) -> Settings:
         updates["resume"] = True
     # else: keep the default (True)
 
-    return replace(settings, **updates) if updates else settings
+    final = replace(settings, **updates) if updates else settings
+    # Split a combined user:pass@host:port --proxy (and any --proxy-auth) into
+    # proxy_server + proxy_username/password so Chrome gets a bare host:port.
+    return _normalize_proxy(final, get("proxy_auth", None))
