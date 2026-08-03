@@ -320,6 +320,12 @@ def launch_chrome_with_profile(settings):
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        # Remove the "controlled by automation" blink signal. Cloudflare reads it
+        # (via navigator.webdriver and friends) and hands automated browsers a
+        # challenge on every navigation, no matter how many get solved. Measured
+        # navigator.webdriver=False here already, but the flag keeps it that way
+        # if a future Chrome starts flipping it for CDP clients.
+        '--disable-blink-features=AutomationControlled',
     ]
 
     # Route through a proxy if configured. Chrome's --proxy-server takes only

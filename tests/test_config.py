@@ -4,7 +4,7 @@ import argparse
 
 import pytest
 
-from web_crawler.config import DEFAULTS, Settings, load_settings
+from web_crawler.config import read_proxy_file, DEFAULTS, Settings, load_settings
 
 
 def _ns(**kw):
@@ -76,3 +76,22 @@ def test_env_malformed_value_ignored(monkeypatch):
 def test_load_settings_accepts_dict():
     s = load_settings({"input": "d.csv"})
     assert s.input_csv == "d.csv"
+
+
+# ── read_proxy_file ─────────────────────────────────────────
+# The rotation list: on a Cloudflare block the only remedy is another exit IP.
+def test_read_proxy_file_parses_one_per_line(tmp_path):
+    f = tmp_path / "proxies.txt"
+    f.write_text("http://u:p@1.2.3.4:1111\nhttp://u:p@5.6.7.8:2222\n", encoding="utf-8")
+    assert read_proxy_file(str(f)) == ["http://u:p@1.2.3.4:1111", "http://u:p@5.6.7.8:2222"]
+
+
+def test_read_proxy_file_skips_blanks_comments_and_duplicates(tmp_path):
+    f = tmp_path / "proxies.txt"
+    f.write_text("\n# a comment\nhost:1\n\nhost:1\nhost:2\n", encoding="utf-8")
+    assert read_proxy_file(str(f)) == ["host:1", "host:2"]
+
+
+def test_read_proxy_file_missing_file_is_empty_not_an_error(tmp_path):
+    assert read_proxy_file(str(tmp_path / "nope.txt")) == []
+    assert read_proxy_file("") == []

@@ -26,10 +26,23 @@ The defence is three-layered, and the pure parts live here:
    unusable.
 """
 
-from urllib.parse import parse_qs, quote_plus, urlsplit
+import re
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 TPS_RESULT_PATH = "/resultaddress"
 CYBER_ADDRESS_PREFIX = "/address/"
+
+# Trailing unit/suite designators. Needed because cyberbackgroundchecks drops
+# the street into a URL *path* verbatim, so a "#260" makes everything after it a
+# fragment and the request that reaches the server is truncated. When the full
+# street can't be searched, retrying without the unit is what gets a real answer
+# (the building's residents) instead of a guaranteed miss.
+_UNIT_PATTERN = re.compile(
+    r"[\s,]+(?:#\s*[\w-]+"
+    r"|(?:apt|apartment|unit|ste|suite|rm|room|fl|floor|bldg|building|lot|trlr|space|spc)"
+    r"\.?\s*#?\s*[\w-]+)\s*$",
+    re.IGNORECASE,
+)
 
 
 def city_state_query(city: str, state: str) -> str:
@@ -158,17 +171,45 @@ def cyber_address_path(street: str, city: str, state: str) -> str:
 
 def cyber_address_url(street: str, city: str, state: str,
                       base: str = "https://www.cyberbackgroundchecks.com") -> str:
-    """Absolute form of :func:`cyber_address_path`."""
-    return base + cyber_address_path(street, city, state)
+    """Absolute, *navigable* form of :func:`cyber_address_path`.
+
+    Percent-encodes each path segment, which matters for one reason: an
+    un-encoded "#" from a unit number ("624 W University Drive #260") makes the
+    rest of the URL a fragment, so ``page.goto`` treats it as a same-document
+    jump, aborts, and never issues a request. ``%23`` makes it a real
+    navigation. (The site's own JS does *not* encode it — see
+    :func:`strip_unit_designator` for the retry that handles what the site does.)
+    """
+    path = cyber_address_path(street, city, state)
+    return base + "/".join(quote(part, safe="~") for part in path.split("/"))
 
 
 def cyber_url_carries_query(url: str, street: str, city: str, state: str) -> bool:
     """True when *url* is the cyber address-results page for our address.
 
-    Compared only up to a ``#``: the site's own handler drops the street into
-    the URL verbatim, so a unit number like "#260" turns everything after it
-    into a fragment. That is the site's behaviour, and the prefix is what
-    actually reached the server."""
-    path = urlsplit(url or "").path.lower()
+    Compared only up to a ``#``, after percent-decoding: the site's own handler
+    drops the street into the URL verbatim, so a unit number like "#260" turns
+    everything after it into a fragment and only the prefix reaches the server.
+    Decoding first means our own ``%23`` navigation and the site's truncated one
+    both compare equal to the address we asked for."""
+    path = unquote(urlsplit(url or "").path).lower()
     want = cyber_address_path(street, city, state).split("#")[0].rstrip("-/")
     return bool(want) and path.startswith(want)
+
+
+def strip_unit_designator(street: str) -> str:
+    """Drop a trailing unit/suite/apartment designator from *street*.
+
+    ``"624 W University Drive #260"`` -> ``"624 W University Drive"``. Returns
+    the street unchanged when there's nothing to strip. Used only as a retry on
+    cyberbackgroundchecks, whose URL scheme cannot represent a "#" unit at all —
+    the building-level search is a real answer where the full street is
+    guaranteed to fail."""
+    stripped = _UNIT_PATTERN.sub("", (street or "").strip()).strip(" ,")
+    return stripped or (street or "").strip()
+
+
+def has_unit_designator(street: str) -> bool:
+    """True when *street* carries a unit designator that could be stripped."""
+    street = (street or "").strip()
+    return bool(street) and strip_unit_designator(street) != street

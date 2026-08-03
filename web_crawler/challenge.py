@@ -1,0 +1,159 @@
+# ============================================================
+# challenge.py — Telling a solvable CAPTCHA from an IP block
+# ============================================================
+"""Classify what Cloudflare is actually showing us, because the two cases need
+opposite responses and the old code conflated them.
+
+Both look like "a Cloudflare page" and both come back with HTTP 403:
+
+- **A challenge** ("Just a moment...", "Captcha Challenge - …") is *solvable*:
+  NopeCHA or the user gets past it and a ``cf_clearance`` cookie is issued.
+  Waiting is the right move.
+- **A block** ("Attention Required! | Cloudflare", "Sorry, you have been
+  blocked") is the WAF refusing this IP outright. There is no widget to solve
+  and no amount of waiting helps — measured live: HTTP 403, no Turnstile iframe,
+  never clears.
+
+Treating a block as a challenge is what produced the "CAPTCHA keeps
+reappearing" behaviour: every row sat in the 300s solve-wait, three attempts
+deep (15 minutes per row) and then failed, while the log kept announcing a fresh
+CAPTCHA. The fix is to detect the block, stop waiting, and tell the caller the
+IP needs to change.
+
+Everything here is pure so the distinction is unit-tested rather than trusted.
+"""
+
+# The WAF block page. "attention required" is Cloudflare's own 1020/1006-family
+# title; the body phrases are what its block page says.
+BLOCK_TITLE_MARKERS = (
+    "attention required",
+    "access denied",
+    "you have been blocked",
+)
+BLOCK_CONTENT_MARKERS = (
+    "sorry, you have been blocked",
+    "you are unable to access",
+    "why have i been blocked",
+    "this website is using a security service to protect itself",
+    "error 1020",
+    "error code: 1020",
+    "access denied",
+)
+
+# A solvable interstitial.
+CHALLENGE_TITLE_MARKERS = (
+    "just a moment",
+    "captcha challenge",
+    "captcha",
+    "verifying you are human",
+    "security check",
+)
+CHALLENGE_CONTENT_MARKERS = (
+    "cf-challenge-running",
+    "challenge-form",
+    "challenge-platform",
+    "checking your browser",
+    "verify you are human",
+    "performing security verification",
+    "needs to review the security of your connection",
+)
+# Markers that an interactive widget is on the page — i.e. there is something a
+# solver can actually act on, so waiting is worthwhile.
+WIDGET_MARKERS = (
+    "challenges.cloudflare.com",
+    "cf-turnstile",
+    "cf-turnstile-response",
+    "g-recaptcha",
+    "h-captcha",
+)
+
+OK = "OK"
+CHALLENGE = "CHALLENGE"
+BLOCKED = "BLOCKED"
+# A page we cannot judge yet — almost always a document mid-navigation, where the
+# title is "" and the body is empty. This state exists because scoring it as OK
+# is what produced the phantom "Challenge resolved after 24.7s" immediately
+# followed by "Still on challenge page after solving": the blank instant between
+# the challenge and the page it reloads into was being read as success.
+UNKNOWN = "UNKNOWN"
+
+# Below this much body text (with no markers and no title) a page is treated as
+# in-transit rather than good. A real homepage is tens of KB.
+_MIN_REAL_CONTENT = 200
+
+
+def classify_page(title: str = "", content: str = "", url: str = "",
+                  status: int = None) -> str:
+    """Return ``OK`` / ``CHALLENGE`` / ``BLOCKED`` / ``UNKNOWN`` for a page.
+
+    *status* is the HTTP status of the document navigation when known. It is
+    deliberately NOT decisive on its own: a solvable challenge is served with 403
+    too (measured), so only the page's own wording separates them.
+
+    Block wins over challenge when both appear — a block page that mentions the
+    challenge platform is still a block. A blank, title-less page is ``UNKNOWN``:
+    callers must keep waiting rather than treat it as cleared.
+    """
+    title_l = (title or "").lower()
+    content_l = (content or "").lower()
+    url_l = (url or "").lower()
+
+    if any(m in title_l for m in BLOCK_TITLE_MARKERS):
+        return BLOCKED
+    if any(m in content_l for m in BLOCK_CONTENT_MARKERS):
+        return BLOCKED
+
+    if "__cf_chl" in url_l or "cf_chl_rt_tk" in url_l:
+        return CHALLENGE
+    if any(m in title_l for m in CHALLENGE_TITLE_MARKERS):
+        return CHALLENGE
+    if any(m in content_l for m in CHALLENGE_CONTENT_MARKERS):
+        return CHALLENGE
+
+    # A bare 403/429/503 with none of the above wording is not a challenge we can
+    # solve — report it as a block so the caller stops instead of waiting for a
+    # widget that will never appear.
+    if status is not None and status in (403, 429, 503):
+        return BLOCKED
+
+    # Nothing to judge: mid-navigation blank, or about:blank.
+    if not title_l.strip() and len(content_l.strip()) < _MIN_REAL_CONTENT:
+        return UNKNOWN
+    if url_l.startswith("about:") or url_l.startswith("data:"):
+        return UNKNOWN
+
+    return OK
+
+
+def is_soft_block(state: str, content: str = "") -> bool:
+    """True for a challenge that offers nothing to solve.
+
+    Measured on a flagged datacenter IP: a "Just a moment..." page with no
+    Turnstile iframe and no challenge-platform script, which never clears however
+    long you wait. It behaves like a block, so callers should treat it as one and
+    change IP rather than spend the row's retries on it."""
+    return state == CHALLENGE and not has_solvable_widget(content)
+
+
+def has_solvable_widget(content: str = "") -> bool:
+    """True when the page carries a CAPTCHA widget a solver could act on.
+
+    Used to decide whether waiting can possibly help: a "Just a moment" page with
+    no widget and no challenge-platform script is a soft block dressed as a
+    challenge."""
+    content_l = (content or "").lower()
+    return any(m in content_l for m in WIDGET_MARKERS)
+
+
+def block_guidance(source: str = "", proxy: str = "") -> str:
+    """The actionable message for a blocked run — one place, so the CLI, the GUI
+    and the logs all say the same thing."""
+    where = f" for {source}" if source else ""
+    via = f" via proxy {proxy}" if proxy else " on your direct connection"
+    return (
+        f"Cloudflare is BLOCKING this IP{where}{via} (HTTP 403 with a block page, "
+        "not a solvable CAPTCHA). Nothing client-side can get past it: "
+        "switch to a different proxy/VPN exit IP, or wait for the block to "
+        "expire (usually minutes to a few hours), then re-run. Repeated rapid "
+        "retries from the same IP extend the block."
+    )

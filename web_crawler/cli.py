@@ -25,7 +25,8 @@ from playwright.async_api import async_playwright
 
 from web_crawler import chrome, vpn
 from web_crawler.browser_search import is_blocked, log_public_ip as tps_log_public_ip
-from web_crawler.config import load_settings
+from web_crawler.challenge import block_guidance
+from web_crawler.config import load_settings, parse_proxy, read_proxy_file
 from web_crawler.proxy_auth import start_proxy_relay
 from web_crawler.records import (
     STATUS_FAILED, STATUS_INPUT_ERROR, STATUS_LOW_CONFIDENCE, STATUS_NOT_FOUND,
@@ -131,6 +132,9 @@ def parse_args(argv=None):
     p.add_argument("--cdp-port", type=int, help="Chrome remote debugging port")
     p.add_argument("--proxy", help="Proxy as host:port, or user:pass@host:port for authenticated proxies")
     p.add_argument("--proxy-auth", help="Proxy credentials as user:pass (alternative to embedding them in --proxy)")
+    p.add_argument("--proxy-file",
+                   help="File of proxies (one per line) to rotate through when Cloudflare "
+                        "blocks an exit IP. Defaults to proxies.txt if present.")
 
     # VPN
     p.add_argument("--set-baseline", action="store_true",
@@ -175,6 +179,94 @@ def prompt_proxy_credentials(settings):
     return replace(settings, proxy_username=user, proxy_password=password)
 
 
+def should_clear_cf_cookies(last_ip, current_ip) -> bool:
+    """Pure: does the stored Cloudflare clearance belong to a different IP?
+
+    ``cf_clearance`` is issued *for one exit IP and User-Agent*. Presenting one
+    from a different IP doesn't just fail to help — Cloudflare treats the
+    mismatch as a bot signal, which is one way a run ends up permanently
+    challenged. So when the outbound IP changes between runs (a new proxy, VPN
+    on/off), the old clearance must go. Unknown IPs are left alone rather than
+    clearing cookies we can't reason about."""
+    if not last_ip or not current_ip:
+        return False
+    return last_ip != current_ip
+
+
+def _ip_state_file(settings) -> str:
+    return os.path.join(settings.user_data_dir or ".", ".last_outbound_ip")
+
+
+def _read_last_ip(settings) -> str:
+    try:
+        with open(_ip_state_file(settings), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _write_last_ip(settings, ip: str):
+    if not ip:
+        return
+    try:
+        os.makedirs(settings.user_data_dir, exist_ok=True)
+        with open(_ip_state_file(settings), "w", encoding="utf-8") as f:
+            f.write(ip)
+    except OSError as e:
+        logger.debug(f"[CF] Could not record the outbound IP: {e}")
+
+
+async def clear_cf_cookies(context, page, host_fragment: str) -> int:
+    """Delete cf_clearance / cf_chl_* for *host_fragment*. Returns how many.
+
+    Uses CDP because Playwright can only clear cookies wholesale, and the
+    profile's site logins are worth keeping."""
+    try:
+        cookies = await context.cookies()
+    except Exception:
+        return 0
+    targets = [c for c in cookies
+               if host_fragment in (c.get("domain") or "")
+               and (c.get("name") == "cf_clearance"
+                    or (c.get("name") or "").startswith("cf_chl"))]
+    if not targets:
+        return 0
+    try:
+        session = await context.new_cdp_session(page)
+        for cookie in targets:
+            await session.send("Network.deleteCookies", {
+                "name": cookie["name"],
+                "domain": cookie.get("domain"),
+                "path": cookie.get("path", "/"),
+            })
+        await session.detach()
+    except Exception as e:
+        logger.debug(f"[CF] Could not delete Cloudflare cookies: {e}")
+        return 0
+    return len(targets)
+
+
+def _target_host(source: str) -> str:
+    return "cyberbackgroundchecks" if source == "cyber" else "truepeoplesearch"
+
+
+def next_proxy(candidates, tried, current=""):
+    """Pure: pick the next proxy to try, or None when the list is exhausted.
+
+    Cloudflare answers a blocked datacenter IP with a 403 block page, not a
+    solvable CAPTCHA, so the only real remedy is a different exit IP. This walks
+    the rotation list in order, skipping anything already tried (and the proxy in
+    use), so a run can recover instead of failing every remaining row.
+    """
+    used = {p for p in tried if p}
+    if current:
+        used.add(current)
+    for candidate in candidates or []:
+        if candidate and candidate not in used:
+            return candidate
+    return None
+
+
 def _select_rows(rows, settings):
     """Apply the --start/--end range, then resume/retry filtering. Returns the
     final list of rows to process (may be empty)."""
@@ -204,6 +296,56 @@ def _select_rows(rows, settings):
     return selected
 
 
+async def _start_browser(pw, settings):
+    """Start the auth relay (if needed), launch Chrome, and connect over CDP.
+
+    Returns ``(browser, context, page, proxy_relay)``. Extracted from ``_run`` so
+    the whole browser+proxy stack can be torn down and restarted mid-run when
+    Cloudflare blocks an exit IP — the proxy is a Chrome *launch* flag, so
+    switching it means relaunching."""
+    proxy_relay = None
+    launch_settings = settings
+    if settings.proxy_server and settings.proxy_username:
+        proxy_relay = await start_proxy_relay(
+            settings.proxy_server, settings.proxy_username, settings.proxy_password)
+        launch_settings = replace(settings, proxy_server=proxy_relay.address,
+                                  proxy_username="", proxy_password="")
+        logger.info(f"[PROXY] Authenticating to {settings.proxy_server} via local relay "
+                    f"{proxy_relay.address}")
+
+    chrome.launch_chrome_with_profile(launch_settings)
+
+    logger.info(f"[INIT] Connecting to Chrome via CDP on port {settings.cdp_port}...")
+    browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{settings.cdp_port}")
+
+    contexts = browser.contexts
+    if contexts:
+        context = contexts[0]
+        logger.info(f"[INIT] Connected to existing context ({len(context.pages)} open tabs)")
+    else:
+        context = await browser.new_context()
+        logger.info("[INIT] Created new browser context")
+
+    page = await context.new_page()
+    logger.info("[INIT] Opened new tab for scraping")
+    for p in context.pages:
+        if p != page and (p.url == "about:blank" or p.url.startswith("data:")):
+            try:
+                await p.close()
+            except Exception:
+                pass
+    return browser, context, page, proxy_relay
+
+
+async def _stop_relay(proxy_relay):
+    """Close the localhost auth relay, if one is running."""
+    if proxy_relay is not None:
+        try:
+            await proxy_relay.aclose()
+        except Exception as e:
+            logger.debug(f"[PROXY] Relay close note: {e}")
+
+
 async def _run(settings, control=None):
     """Async core: launch Chrome, connect over CDP, process rows.
 
@@ -229,46 +371,32 @@ async def _run(settings, control=None):
         logger.info("[INIT] Nothing left to process — all selected rows are already done.")
         return
 
-    # Authenticated proxy: Chrome's --proxy-server can't carry credentials, so
-    # start a localhost relay that injects them and point Chrome at the relay.
-    proxy_relay = None
-    launch_settings = settings
-    if settings.proxy_server and settings.proxy_username:
-        proxy_relay = await start_proxy_relay(
-            settings.proxy_server, settings.proxy_username, settings.proxy_password)
-        launch_settings = replace(settings, proxy_server=proxy_relay.address,
-                                  proxy_username="", proxy_password="")
-        logger.info(f"[PROXY] Authenticating to {settings.proxy_server} via local relay "
-                    f"{proxy_relay.address}")
-
-    chrome.launch_chrome_with_profile(launch_settings)
     results, failed, not_found, input_errors = [], [], [], []
+    # Proxy rotation list: used only when Cloudflare *blocks* an exit IP, which
+    # no amount of CAPTCHA solving can fix.
+    proxy_candidates = read_proxy_file(settings.proxy_file)
+    tried_proxies = [settings.proxy_server] if settings.proxy_server else []
+    if proxy_candidates:
+        logger.info(f"[PROXY] {len(proxy_candidates)} proxy/proxies available for rotation "
+                    f"from {settings.proxy_file}")
 
     async with async_playwright() as pw:
-        logger.info(f"[INIT] Connecting to Chrome via CDP on port {settings.cdp_port}...")
-        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{settings.cdp_port}")
-
-        contexts = browser.contexts
-        if contexts:
-            context = contexts[0]
-            logger.info(f"[INIT] Connected to existing context ({len(context.pages)} open tabs)")
-        else:
-            context = await browser.new_context()
-            logger.info("[INIT] Created new browser context")
-
-        page = await context.new_page()
-        logger.info("[INIT] Opened new tab for scraping")
-        for p in context.pages:
-            if p != page and (p.url == "about:blank" or p.url.startswith("data:")):
-                try:
-                    await p.close()
-                except Exception:
-                    pass
+        browser, context, page, proxy_relay = await _start_browser(pw, settings)
 
         search_mod = _get_search_module(settings.source)
-        await search_mod.log_public_ip(page, settings.proxy_server)
+        current_ip = await search_mod.log_public_ip(page, settings.proxy_server)
+
+        # A cf_clearance minted for a different exit IP is worse than none: the
+        # mismatch reads as a bot signal and every navigation gets challenged.
+        # Drop it whenever the outbound IP has changed since the last run.
+        if should_clear_cf_cookies(_read_last_ip(settings), current_ip):
+            dropped = await clear_cf_cookies(context, page, _target_host(settings.source))
+            logger.info(f"[CF] Outbound IP changed since the last run — dropped {dropped} "
+                        f"stale Cloudflare cookie(s) so a fresh clearance can be issued")
+        _write_last_ip(settings, current_ip)
 
         stopped_early = False
+        blocked_abort = False   # set when every proxy is blocked; ends the run cleanly
         for idx, row in enumerate(rows, 1):
             # Honor GUI pause/stop at the (crash-safe) row boundary.
             if control is not None:
@@ -296,10 +424,42 @@ async def _run(settings, control=None):
             no_results = False
             input_error = False
             try:
-                for attempt in range(1, settings.max_retries + 1):
+                attempt = 0
+                while attempt < settings.max_retries:
+                    attempt += 1
                     logger.info(f"[ROW {idx}] Attempt {attempt}/{settings.max_retries}")
                     data = await search_mod.search_property(page, target_name, address, city, state, settings)
 
+                    if data == "IP_BLOCKED":
+                        # Cloudflare is refusing this exit IP outright (403 block
+                        # page, no solvable widget). Retrying from the same IP is
+                        # pointless and prolongs the block — switch IP instead.
+                        candidate = next_proxy(proxy_candidates, tried_proxies,
+                                               settings.proxy_server)
+                        if candidate is None:
+                            logger.error(f"[ROW {idx}] IP is blocked and no untried proxy is "
+                                         f"left — stopping the run so progress is kept.")
+                            logger.error(f"[ROW {idx}] {block_guidance(settings.source, settings.proxy_server)}")
+                            blocked_abort = True
+                            break
+                        logger.warning(f"[ROW {idx}] IP blocked by Cloudflare — rotating to the "
+                                       f"next proxy and relaunching Chrome.")
+                        tried_proxies.append(candidate)
+                        server, user, password = parse_proxy(candidate)
+                        settings = replace(settings, proxy_server=server,
+                                           proxy_username=user, proxy_password=password)
+                        await _stop_relay(proxy_relay)
+                        browser, context, page, proxy_relay = await _start_browser(pw, settings)
+                        new_ip = await search_mod.log_public_ip(page, settings.proxy_server)
+                        # The stored clearance belongs to the blocked IP.
+                        dropped = await clear_cf_cookies(context, page,
+                                                         _target_host(settings.source))
+                        if dropped:
+                            logger.info(f"[CF] Dropped {dropped} Cloudflare cookie(s) from the "
+                                        f"previous IP")
+                        _write_last_ip(settings, new_ip)
+                        attempt -= 1  # a proxy switch is not one of the row's retries
+                        continue
                     if data == "CHALLENGE_FAILED":
                         logger.warning(f"[ROW {idx}] Challenge failed, retrying after backoff...")
                         await asyncio.sleep(10)
@@ -354,6 +514,13 @@ async def _run(settings, control=None):
                         stopped_early = True
                         break
 
+            if blocked_abort:
+                stopped_early = True
+                logger.error(f"[STOP] Run stopped at row {idx} — Cloudflare is blocking every "
+                             f"available IP. Progress up to here is saved; re-run with a "
+                             f"working proxy/VPN to continue (resume skips finished rows).")
+                break
+
             if no_results:
                 not_found.append(row)
                 save_single_result(make_status_record(row, STATUS_NOT_FOUND, settings.source), settings.output_csv)
@@ -380,9 +547,7 @@ async def _run(settings, control=None):
         # Do NOT close the browser — it's the user's personal Chrome.
         logger.info("[CLEANUP] Disconnecting from Chrome (browser stays open)")
 
-    if proxy_relay is not None:
-        await proxy_relay.aclose()
-        logger.info("[CLEANUP] Local proxy relay stopped")
+    await _stop_relay(proxy_relay)
 
     # Export xlsx from the crash-safe CSV.
     _export(settings)

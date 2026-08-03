@@ -12,6 +12,10 @@ unit-test against a fake page.
 import asyncio
 import logging
 
+from web_crawler.challenge import (
+    BLOCKED, OK, UNKNOWN, block_guidance, classify_page, has_solvable_widget,
+    is_soft_block,
+)
 from web_crawler.extractor import extract_profile_data
 from web_crawler.form_fill import (
     click_button, fill_input, first_visible, read_values, site_error_message,
@@ -55,6 +59,10 @@ ADDRESS_TAB_SELECTOR = (
 ADDRESS_TAB_ACTIVE_SELECTOR = '.search-type-addr.search-type-selected'
 # The site's own inline validation message (e.g. "Street address is required").
 SITE_ERROR_SELECTOR = '.error-message'
+# How long to give a challenge page to produce a solvable widget before
+# concluding it's a soft block. Measured: a real challenge shows its widget /
+# challenge-platform script within a couple of seconds.
+_NO_WIDGET_GRACE = 30
 # Selector that indicates a results list or a profile detail page has loaded.
 RESULTS_READY_SELECTOR = '.card, .person-detail, .result-item'
 # Selector that indicates a profile detail page (the page we extract from) loaded.
@@ -142,9 +150,55 @@ async def wait_for_any(page, selector: str, timeout: int) -> bool:
         return False
 
 
+async def page_state(page, status: int = None) -> str:
+    """Classify the current page as OK / CHALLENGE / BLOCKED.
+
+    See :mod:`web_crawler.challenge`: a solvable challenge and an outright IP
+    block both arrive as HTTP 403 Cloudflare pages, and only the page's wording
+    tells them apart."""
+    try:
+        title = await page.title()
+        content = (await page.content())[:6000]
+        url = getattr(page, "url", "") or ""
+    except Exception:
+        # A page that can't be read (navigating, closed) is NOT a cleared page.
+        return UNKNOWN
+    return classify_page(title=title, content=content, url=url, status=status)
+
+
+async def is_hard_block(page, status: int = None) -> bool:
+    """True when Cloudflare is refusing this IP rather than challenging it."""
+    return await page_state(page, status) == BLOCKED
+
+
+async def is_blocked_or_soft_blocked(page) -> bool:
+    """True for a hard block OR a widget-less challenge that never clears.
+
+    Both mean "this exit IP is not getting through", which the caller answers by
+    switching IP — not by spending the row's remaining retries."""
+    state = await page_state(page)
+    if state == BLOCKED:
+        return True
+    try:
+        content = (await page.content())[:6000]
+    except Exception:
+        return False
+    return is_soft_block(state, content)
+
+
 async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
     """Wait for the CAPTCHA to be solved — by the NopeCHA extension or manually.
-    Polls every 3 seconds. Returns True if resolved, False on timeout."""
+    Polls every 3 seconds. Returns True if resolved, False on timeout.
+
+    Bails out early on two states where waiting provably cannot help, instead of
+    burning the whole timeout (which, at 300s × 3 attempts, is 15 minutes per
+    row and reads in the log as "the CAPTCHA keeps coming back"):
+
+    - the page turns into a WAF **block** page (no widget exists to solve), or
+    - after ``_NO_WIDGET_GRACE`` seconds there is still no CAPTCHA widget and no
+      challenge-platform script on the page — a soft block wearing a
+      "Just a moment..." title.
+    """
     logger.info("=" * 50)
     logger.info("[CAPTCHA] CAPTCHA/Challenge detected!")
     logger.info("[CAPTCHA] Waiting for your extension or manual solve...")
@@ -153,16 +207,50 @@ async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
 
     start = asyncio.get_event_loop().time()
     while asyncio.get_event_loop().time() - start < timeout_seconds:
+        elapsed = asyncio.get_event_loop().time() - start
         try:
-            if not await is_cloudflare_challenge(page):
-                elapsed = asyncio.get_event_loop().time() - start
+            state = await page_state(page)
+            if state == OK:
                 logger.info(f"[CAPTCHA] Challenge resolved after {elapsed:.1f}s")
                 return True
+            if state == BLOCKED:
+                logger.error(f"[CAPTCHA] This is a Cloudflare BLOCK page, not a solvable "
+                             f"challenge — giving up after {elapsed:.1f}s instead of "
+                             f"waiting {timeout_seconds}s.")
+                return False
+            if elapsed >= _NO_WIDGET_GRACE:
+                content = (await page.content())[:6000]
+                if not has_solvable_widget(content):
+                    logger.error(
+                        f"[CAPTCHA] No CAPTCHA widget appeared in {elapsed:.0f}s — the site "
+                        "is soft-blocking this IP rather than offering a challenge to "
+                        "solve. Not waiting out the full timeout.")
+                    return False
         except Exception as e:
             logger.debug(f"[CAPTCHA] Check error (normal during navigation): {e}")
         await asyncio.sleep(3)
 
     logger.error(f"[CAPTCHA] Timed out after {timeout_seconds}s — challenge not solved")
+    return False
+
+
+async def wait_for_challenge_to_clear(page, seconds: int = 45) -> bool:
+    """Poll until the challenge is *stably* gone, not just momentarily absent.
+
+    Cloudflare's JS challenge passes and then reloads the page, so a single check
+    immediately after the solve still sees "Just a moment..." / the CAPTCHA title
+    and reports failure — which turned searches that would have succeeded into
+    CHALLENGE_FAILED rows. Requiring two clear reads a second apart rides out
+    that reload."""
+    for _ in range(max(1, seconds // 3)):
+        # page_state (not `not is_cloudflare_challenge`) because a blank page
+        # mid-navigation is UNKNOWN, not cleared — mistaking it for cleared is
+        # what produced "resolved" immediately followed by "still on challenge".
+        if await page_state(page) == OK:
+            await asyncio.sleep(1)
+            if await page_state(page) == OK:
+                return True
+        await asyncio.sleep(3)
     return False
 
 
@@ -221,24 +309,42 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     logger.info(f"[SEARCH] Looking up: {target_name} at {address}, {city_state}")
 
     # Step 1: Navigate to the homepage
+    status = None
     try:
-        await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=page_timeout)
+        response = await page.goto(TARGET_URL, wait_until="domcontentloaded",
+                                   timeout=page_timeout)
+        status = response.status if response is not None else None
         if not await wait_for_any(page, FORM_READY_SELECTOR, timeout=10000):
             logger.debug("[SEARCH] Search form not visible yet (possible challenge page)")
     except Exception as e:
         logger.error(f"[SEARCH] Failed to load homepage: {e}")
         return None
 
+    # Step 1b: A Cloudflare *block* is not a CAPTCHA. Report it immediately —
+    # retrying or waiting only lengthens the block (see challenge.py).
+    if await is_hard_block(page, status):
+        logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server)}")
+        return "IP_BLOCKED"
+
     # Step 2: Handle Cloudflare challenge — wait for extension/manual solve
     if await is_cloudflare_challenge(page):
         logger.info("[SEARCH] Cloudflare challenge detected, waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
+            if await is_blocked_or_soft_blocked(page):
+                logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server)}")
+                return "IP_BLOCKED"
             logger.error("[SEARCH] Could not solve Cloudflare challenge (timed out)")
             return "CHALLENGE_FAILED"
         logger.info("[SEARCH] Waiting for page to settle after CAPTCHA solve...")
         await wait_for_any(page, FORM_READY_SELECTOR, timeout=15000)
-        if await is_cloudflare_challenge(page):
+        # Poll rather than check once: the challenge reloads the page as it
+        # passes, so an immediate check still sees the interstitial.
+        if not await wait_for_challenge_to_clear(page, 45):
+            if await is_blocked_or_soft_blocked(page):
+                logger.error(f"[SEARCH] The challenge will not clear for this IP — "
+                             f"{block_guidance('truepeoplesearch', settings.proxy_server)}")
+                return "IP_BLOCKED"
             logger.error("[SEARCH] Still on challenge page after solving")
             return "CHALLENGE_FAILED"
 
@@ -297,18 +403,20 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning("[SEARCH] Blocked after search submission")
         return None
 
-    # Step 8: The site rejected what we typed (e.g. "Street address is required").
-    site_error = await site_error_message(page, SITE_ERROR_SELECTOR)
-    if site_error:
-        logger.error(f"[SEARCH] Site rejected the search input: {site_error}")
-        return "INPUT_ERROR"
-
-    # Step 9: Prove the page we're on actually searched OUR address. The submit
+    # Step 8: Prove the page we're on actually searched OUR address. The submit
     # is a GET to /resultaddress?streetaddress=…&citystatezip=…, so the URL is
     # the receipt: if our values aren't in it, the form submitted stale or empty
-    # criteria and any "no results" here would be meaningless. Retry once by
-    # navigating to that URL ourselves.
+    # criteria and any "no results" here would be meaningless.
+    #
+    # The site's own validation message ("Street address is required") is only
+    # consulted here, inside the failure branch: a rejected input leaves us on the
+    # homepage, and a results page could carry its own banner that would
+    # otherwise mark a good row INPUT_ERROR.
     if not tps_url_carries_query(page.url, address, city, state):
+        site_error = await site_error_message(page, SITE_ERROR_SELECTOR)
+        if site_error:
+            logger.error(f"[SEARCH] Site rejected the search input: {site_error}")
+            return "INPUT_ERROR"
         logger.warning(f"[SEARCH] Results URL does not carry the searched address "
                        f"({page.url}) — retrying via the direct address URL.")
         return await search_by_address_url(page, target_name, address, city, state, settings)

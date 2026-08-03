@@ -56,6 +56,38 @@ def _default_baseline() -> str:
     return os.path.join(PROJECT_DIR, ".vpn_baseline")
 
 
+def _default_proxy_file() -> str:
+    """The project's proxies.txt, if the client keeps one there.
+
+    Returns "" when absent, so a missing file is simply "no rotation list"
+    rather than an error."""
+    path = os.path.join(PROJECT_DIR, "proxies.txt")
+    return path if os.path.isfile(path) else ""
+
+
+def read_proxy_file(path: str) -> list:
+    """Read one proxy per line, ignoring blanks and ``#`` comments.
+
+    Kept pure-ish (only reads the given path) so proxy-list parsing is testable;
+    unreadable files yield an empty list rather than raising, because a broken
+    rotation list must never stop a run that was given an explicit --proxy."""
+    if not path:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    proxies = []
+    for line in lines:
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry not in proxies:
+            proxies.append(entry)
+    return proxies
+
+
 def _default_user_data_dir() -> str:
     """A dedicated, project-local Chrome user-data dir.
 
@@ -97,6 +129,12 @@ class Settings:
     proxy_username: str = ""
     proxy_password: str = ""
     proxy_bypass: str = "localhost,127.0.0.1"
+    # A file of one proxy per line (the project's proxies.txt by default, when it
+    # exists). Cloudflare blocks a datacenter exit IP outright rather than
+    # challenging it, and no client-side solving gets past that — so on a block
+    # the run switches to the next proxy in this list instead of retrying into
+    # the same wall. See web_crawler.challenge.
+    proxy_file: str = field(default_factory=lambda: _default_proxy_file())
 
     # ── Result matching ─────────────────────────────────────
     min_match_score: float = 0.5
@@ -151,6 +189,7 @@ _ENV_MAP = {
     "proxy_username": ("WEB_CRAWLER_PROXY_USERNAME", str),
     "proxy_password": ("WEB_CRAWLER_PROXY_PASSWORD", str),
     "proxy_bypass": ("WEB_CRAWLER_PROXY_BYPASS", str),
+    "proxy_file": ("WEB_CRAWLER_PROXY_FILE", str),
     "min_match_score": ("WEB_CRAWLER_MIN_MATCH_SCORE", float),
     "max_retries": ("WEB_CRAWLER_MAX_RETRIES", int),
     "captcha_solve_timeout": ("WEB_CRAWLER_CAPTCHA_TIMEOUT", int),
@@ -166,6 +205,7 @@ _CLI_MAP = {
     "profile_dir": "profile",
     "cdp_port": "cdp_port",
     "proxy_server": "proxy",
+    "proxy_file": "proxy_file",
     "start_row": "start",
     "end_row": "end",
     "retry_failed": "retry_failed",

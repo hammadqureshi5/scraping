@@ -94,6 +94,82 @@ so on a desktop window it left the address panel closed. Cyber's
 be sent as "City, State" (`form_input.city_state_query`) or the site rejects the
 search as invalid.
 
+Cyber cannot search a **unit number** at all: its handler drops the street into a
+URL *path* unescaped, so "624 W University Drive #260" makes everything after the
+`#` a fragment and only the prefix reaches the server. `cyber_address_url`
+percent-encodes it (so our own navigation isn't a no-op same-document jump), and
+after a genuine "no results" the flow retries at building level via
+`strip_unit_designator`, logging that it did so.
+
+### Cyber results & detail pages
+
+- **Person card**: `.card.card-hover` that contains a VIEW DETAILS button. Both
+  halves of that filter matter — the *first* `.card.card-hover` on the page is the
+  "Current Address Property Summary" (bedrooms, year built…), and every person
+  card also links to relatives (`a.relative`) and associates (`a.associate`) with
+  `/detail/` URLs, so the card's own profile is only `a.btn-primary[href*="/detail/"]`.
+- **Card/detail name**: `.name-given` — the heading is
+  `<span class="name-given">Aaron Gutierrez</span> <span class="age">28</span>`, so
+  reading the whole `h2`/`h1` drags "Age: 28" into the name and wrecks the match score.
+- **No Person JSON-LD anywhere on this site** (only BreadcrumbList / Organization /
+  SiteNavigationElement), so `cyber_extractor` is HTML-first — the opposite of
+  `extractor.py`. Phones are `a.phone` and emails `a.email` (`/phone/…`, `/email/…`
+  hrefs); there are **no** `tel:`/`mailto:` links, which is why the original
+  `a[href^="tel:"]` probe always returned empty. The current address is
+  `a.address-current` with two `span.d-block` lines (street, then "City, ST ZIP +4");
+  read those spans rather than the anchor's `inner_text`, which relies on the
+  site's CSS to separate the lines.
+
+### "The CAPTCHA keeps reappearing" — what it actually was
+
+Four separate causes, all measured with `tools/captcha_diag.py` (which prints the
+evidence for each: automation fingerprint, `cf_clearance` state, exit-IP
+stability, whether a solvable widget exists, and the HTTP status):
+
+1. **A block was being treated as a CAPTCHA.** Cloudflare serves both a solvable
+   challenge ("Just a moment...", "Captcha Challenge - …") *and* an outright WAF
+   block ("Attention Required! | Cloudflare") with **HTTP 403**. The block has no
+   widget and never clears, but the code waited `captcha_solve_timeout` (300s) on
+   it, three attempts per row — 15 minutes per row, each announcing a fresh
+   CAPTCHA. `challenge.classify_page` now separates them; a block returns the
+   `"IP_BLOCKED"` sentinel immediately.
+2. **A blank page read as "solved".** Mid-navigation the document has no title and
+   no body, and `not is_cloudflare_challenge(page)` is true for it — so the wait
+   logged "Challenge resolved after 24.7s" and the next check logged "Still on
+   challenge page after solving". That is the reappearing CAPTCHA in the logs.
+   Hence `challenge.UNKNOWN`: only a positively-good page (`page_state() == OK`)
+   counts as cleared, and an unreadable page is never OK.
+3. **Soft blocks.** A "Just a moment" page with no Turnstile iframe and no
+   challenge-platform script never clears no matter how long you wait
+   (`challenge.is_soft_block`). Treated as a blocked IP, so the run rotates away
+   after ~30s instead of burning the row's retries.
+4. **A stale `cf_clearance`.** The cookie is bound to the exit IP and UA that
+   earned it; presenting one from a different IP is itself a bot signal. The run
+   now records the outbound IP (`.last_outbound_ip` in the profile dir) and drops
+   `cf_clearance`/`cf_chl_*` whenever the IP changed (`cli.should_clear_cf_cookies`).
+
+**Proxy rotation.** Because a blocked IP cannot be fixed client-side, an
+`"IP_BLOCKED"` row rotates to the next proxy in `proxies.txt` (or `--proxy-file`),
+relaunches Chrome, drops the old clearance, and retries the same row — the switch
+doesn't count against `max_retries`. When every proxy is exhausted the run stops
+cleanly with `challenge.block_guidance` rather than failing every remaining row;
+progress is saved and resume picks up where it left off.
+
+Also: the launched Chrome now passes `--disable-blink-features=AutomationControlled`.
+`navigator.webdriver` already measured False (a manually launched Chrome + CDP
+attach doesn't set it), but the flag keeps it that way.
+
+### Cloudflare challenges clear *after* a reload
+
+`wait_for_manual_captcha_solve` returning True is not enough: the challenge passes
+and *then* reloads the page, so an immediate `is_cloudflare_challenge` check still
+sees the interstitial and the row was recorded as CHALLENGE_FAILED even though the
+search would have worked. Both flows now call `wait_for_challenge_to_clear`, which
+requires two clear reads a second apart. Note also that deep result URLs get
+challenged far more aggressively than form submissions — the form path (with its
+referer) is the primary route on purpose, and the direct-URL builders are the
+fallback.
+
 ### Chrome profile resolution
 
 `Settings.profile_dir` names a profile *inside* `user_data_dir`. Chrome silently

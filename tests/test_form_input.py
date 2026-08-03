@@ -10,7 +10,8 @@ page we landed on really searched the row's address.
 from web_crawler.form_input import (
     address_fields_landed, check_fields_landed, city_state_query,
     cyber_address_path, cyber_address_url, cyber_url_carries_query,
-    normalize_value, tps_address_url, tps_url_carries_query,
+    has_unit_designator, normalize_value, strip_unit_designator,
+    tps_address_url, tps_url_carries_query,
 )
 
 
@@ -169,3 +170,51 @@ def test_cyber_url_carries_query_handles_unit_numbers_truncated_by_the_site():
     assert cyber_url_carries_query(
         "https://www.cyberbackgroundchecks.com/address/624-w-university-drive-",
         "624 W University Drive #260", "Denton", "Texas") is True
+
+
+# ── unit designators (cyber cannot represent them in its URL) ────
+def test_strip_unit_designator_hash_number():
+    assert strip_unit_designator("624 W University Drive #260") == "624 W University Drive"
+
+
+def test_strip_unit_designator_apt_and_suite_words():
+    assert strip_unit_designator("413 Gib Woodall Dr Apt 2") == "413 Gib Woodall Dr"
+    assert strip_unit_designator("100 Main St, Suite 300") == "100 Main St"
+    assert strip_unit_designator("55 Oak Blvd Ste. 4B") == "55 Oak Blvd"
+    assert strip_unit_designator("7 Elm Ct Unit 12") == "7 Elm Ct"
+
+
+def test_strip_unit_designator_leaves_plain_streets_alone():
+    assert strip_unit_designator("7793 Oak Drive") == "7793 Oak Drive"
+    # A house number is not a unit — must never be stripped.
+    assert strip_unit_designator("360 N Armstrong Road") == "360 N Armstrong Road"
+
+
+def test_strip_unit_designator_never_returns_empty():
+    assert strip_unit_designator("#260") == "#260"
+    assert strip_unit_designator("") == ""
+
+
+def test_has_unit_designator():
+    assert has_unit_designator("624 W University Drive #260") is True
+    assert has_unit_designator("7793 Oak Drive") is False
+    assert has_unit_designator("") is False
+
+
+def test_cyber_address_url_encodes_a_unit_hash():
+    # Unencoded, the "#" makes the rest a fragment and page.goto never navigates.
+    url = cyber_address_url("624 W University Drive #260", "Denton", "Texas")
+    assert "%23260" in url
+    assert "#" not in url
+
+
+def test_cyber_url_carries_query_matches_our_encoded_navigation():
+    assert cyber_url_carries_query(
+        "https://www.cyberbackgroundchecks.com/address/624-w-university-drive-%23260/denton/texas",
+        "624 W University Drive #260", "Denton", "Texas") is True
+
+
+def test_cyber_url_carries_query_matches_building_level_retry():
+    assert cyber_url_carries_query(
+        "https://www.cyberbackgroundchecks.com/address/624-w-university-drive/denton/texas",
+        "624 W University Drive", "Denton", "Texas") is True

@@ -10,12 +10,17 @@ selectors and extraction logic for cyberbackgroundchecks.com.
 import asyncio
 import logging
 
+from web_crawler.challenge import (
+    BLOCKED, OK, UNKNOWN, block_guidance, classify_page, has_solvable_widget,
+    is_soft_block,
+)
 from web_crawler.cyber_extractor import extract_profile_data
 from web_crawler.form_fill import (
     click_button, fill_input, first_visible, read_values, site_error_message,
 )
 from web_crawler.form_input import (
     check_fields_landed, city_state_query, cyber_address_url, cyber_url_carries_query,
+    has_unit_designator, strip_unit_designator,
 )
 from web_crawler.records import (
     STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, score_name_match,
@@ -42,9 +47,23 @@ FORM_READY_SELECTOR = (
     '#pills-tab, #SearchCriteriaViewModel_LastName'
 )
 RESULTS_READY_SELECTOR = (
-    '.card, .person-card, .identity, [class*="result"], a[href*="/detail/"]'
+    'h1.total-records-label, .card.card-hover, a.btn-primary[href*="/detail/"]'
 )
-DETAIL_READY_SELECTOR = 'h1, .card, script[type="application/ld+json"]'
+DETAIL_READY_SELECTOR = 'script[type="application/ld+json"], h1, .card'
+
+# ── Results page, verified against a live search ──────────────
+# A person card is a .card.card-hover that carries a VIEW DETAILS button. The
+# filter matters: the first .card.card-hover on the page is the "Current Address
+# Property Summary" (bedrooms/year built/…), and each person card ALSO links to
+# relatives (a.relative) and associates (a.associate) with /detail/ URLs — so
+# only the .btn-primary link is that card's own profile.
+PERSON_CARD_SELECTOR = '.card.card-hover:has(a.btn-primary[href*="/detail/"])'
+# The card heading is "<span class=name-given>Aaron Gutierrez</span> Age: 28", so
+# .name-given is taken directly — reading the whole h2 drags "Age: 28" into the
+# name and drops the match score.
+CARD_NAME_SELECTOR = '.name-given, .card-header h2, h2.mb-0, h2'
+CARD_DETAIL_LINK_SELECTOR = 'a.btn-primary[href*="/detail/"]'
+TOTAL_RESULTS_SELECTOR = 'h1.total-records-label'
 
 # The Address panel and its two inputs. AddressLine2 has NO name attribute —
 # the site's JS reads it by id — so id is the only reliable handle.
@@ -60,9 +79,15 @@ SUBMIT_BUTTON_SELECTOR = '#button-search-by-address'
 ADDRESS_TAB_SELECTOR = '#pills-search-by-address-tab, a[href="/address"]'
 # The single inline validation box, e.g. "Please supply a valid address".
 SITE_ERROR_SELECTOR = '.alert'
+# How long to give a challenge page to produce a solvable widget before
+# concluding it is a soft block rather than a challenge.
+_NO_WIDGET_GRACE = 30
 
-# No results markers specific to this site
+# No results markers specific to this site. "0 results for" is the real one: a
+# populated page says "33 results for 7793 Oak Drive Mansfield, TEXAS" in
+# h1.total-records-label, so the zero case reads "0 results for …".
 NO_RESULTS_MARKERS = (
+    "0 results for",
     "no results found",
     "0 records found",
     "we could not find any records",
@@ -125,8 +150,45 @@ async def wait_for_any(page, selector: str, timeout: int) -> bool:
         return False
 
 
+async def page_state(page, status: int = None) -> str:
+    """Classify the current page as OK / CHALLENGE / BLOCKED (see challenge.py)."""
+    try:
+        title = await page.title()
+        content = (await page.content())[:6000]
+        url = getattr(page, "url", "") or ""
+    except Exception:
+        # A page that can't be read (navigating, closed) is NOT a cleared page.
+        return UNKNOWN
+    return classify_page(title=title, content=content, url=url, status=status)
+
+
+async def is_hard_block(page, status: int = None) -> bool:
+    """True when Cloudflare is refusing this IP rather than challenging it."""
+    return await page_state(page, status) == BLOCKED
+
+
+async def is_blocked_or_soft_blocked(page) -> bool:
+    """True for a hard block OR a widget-less challenge that never clears.
+
+    Both mean "this exit IP is not getting through", which the caller answers by
+    switching IP — not by spending the row's remaining retries."""
+    state = await page_state(page)
+    if state == BLOCKED:
+        return True
+    try:
+        content = (await page.content())[:6000]
+    except Exception:
+        return False
+    return is_soft_block(state, content)
+
+
 async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
-    """Wait for CAPTCHA to be solved - by NopeCHA extension or manually."""
+    """Wait for CAPTCHA to be solved - by NopeCHA extension or manually.
+
+    Gives up early when the page is a WAF block, or when no CAPTCHA widget has
+    appeared within ``_NO_WIDGET_GRACE`` seconds — in both cases waiting out the
+    full timeout only burns minutes per row and makes the log look like an endless
+    stream of fresh CAPTCHAs."""
     logger.info("=" * 50)
     logger.info("[CAPTCHA] CAPTCHA/Challenge detected!")
     logger.info("[CAPTCHA] Waiting for your extension or manual solve...")
@@ -135,16 +197,48 @@ async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
 
     start = asyncio.get_event_loop().time()
     while asyncio.get_event_loop().time() - start < timeout_seconds:
+        elapsed = asyncio.get_event_loop().time() - start
         try:
-            if not await is_cloudflare_challenge(page):
-                elapsed = asyncio.get_event_loop().time() - start
+            state = await page_state(page)
+            if state == OK:
                 logger.info(f"[CAPTCHA] Challenge resolved after {elapsed:.1f}s")
                 return True
+            if state == BLOCKED:
+                logger.error(f"[CAPTCHA] This is a Cloudflare BLOCK page, not a solvable "
+                             f"challenge — giving up after {elapsed:.1f}s.")
+                return False
+            if elapsed >= _NO_WIDGET_GRACE:
+                content = (await page.content())[:6000]
+                if not has_solvable_widget(content):
+                    logger.error(
+                        f"[CAPTCHA] No CAPTCHA widget appeared in {elapsed:.0f}s — the site "
+                        "is soft-blocking this IP rather than offering a solvable challenge.")
+                    return False
         except Exception as e:
             logger.debug(f"[CAPTCHA] Check error (normal during navigation): {e}")
         await asyncio.sleep(3)
 
     logger.error(f"[CAPTCHA] Timed out after {timeout_seconds}s — challenge not solved")
+    return False
+
+
+async def wait_for_challenge_to_clear(page, seconds: int = 45) -> bool:
+    """Poll until the challenge is *stably* gone, not just momentarily absent.
+
+    Cloudflare's JS challenge passes and then reloads the page, so a single check
+    right after the solve still sees "Just a moment..." and reports failure —
+    which is how a search that would have succeeded got recorded as
+    CHALLENGE_FAILED. Requiring two clear reads a second apart rides out that
+    reload."""
+    for _ in range(max(1, seconds // 3)):
+        # page_state (not `not is_cloudflare_challenge`) because a blank page
+        # mid-navigation is UNKNOWN, not cleared — mistaking it for cleared is
+        # what produced "resolved" immediately followed by "still on challenge".
+        if await page_state(page) == OK:
+            await asyncio.sleep(1)
+            if await page_state(page) == OK:
+                return True
+        await asyncio.sleep(3)
     return False
 
 
@@ -271,6 +365,35 @@ async def submit_address_form(page, el_timeout: int) -> bool:
     return False
 
 
+async def _goto_address_results(page, street, city, state, settings) -> str:
+    """Navigate straight to the address-results URL for *street*.
+
+    Returns "OK", or a sentinel string the caller should return as-is
+    ("CHALLENGE_FAILED" / "INPUT_ERROR" / None-equivalent "FAILED" handling).
+    """
+    from web_crawler.config import CYBER_TARGET_URL
+
+    target_url = cyber_address_url(street, city, state, base=CYBER_TARGET_URL.rstrip("/"))
+    logger.info(f"[SEARCH] Navigating to the address results URL: {target_url}")
+    try:
+        await page.goto(target_url, wait_until="domcontentloaded",
+                        timeout=settings.page_load_timeout)
+    except Exception as e:
+        logger.error(f"[SEARCH] Address results URL failed to load: {e}")
+        return "FAILED"
+    if await is_cloudflare_challenge(page):
+        if not await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout):
+            return "CHALLENGE_FAILED"
+    if await is_blocked(page):
+        logger.warning("[SEARCH] Blocked on the address results URL")
+        return "FAILED"
+    if not cyber_url_carries_query(page.url, street, city, state):
+        logger.error(f"[SEARCH] The site would not accept this address "
+                     f"(landed on {page.url}) — recording an input error.")
+        return "INPUT_ERROR"
+    return "OK"
+
+
 async def search_property(page, target_name, address, city, state, settings) -> dict | None:
     """Core scraping logic for cyberbackgroundchecks: navigate, fill form, extract data.
 
@@ -295,24 +418,43 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     # instead of a load-then-click, and it can't leave us on the Name panel (the
     # bug that had the city typed into the name search's "City & State" box).
     address_url = CYBER_TARGET_URL.rstrip("/") + "/address"
+    status = None
     try:
-        await page.goto(address_url, wait_until="domcontentloaded", timeout=page_timeout)
+        response = await page.goto(address_url, wait_until="domcontentloaded",
+                                   timeout=page_timeout)
+        status = response.status if response is not None else None
         if not await wait_for_any(page, FORM_READY_SELECTOR, timeout=10000):
             logger.debug("[SEARCH] Search form not visible yet (possible challenge page)")
     except Exception as e:
         logger.error(f"[SEARCH] Failed to load the address search page: {e}")
         return None
 
+    # A Cloudflare *block* is not a CAPTCHA: report it at once rather than
+    # waiting for a widget that will never appear.
+    if await is_hard_block(page, status):
+        logger.error(f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+        return "IP_BLOCKED"
+
     # Step 2: Handle Cloudflare challenge
     if await is_cloudflare_challenge(page):
         logger.info("[SEARCH] Cloudflare challenge detected, waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
+            if await is_blocked_or_soft_blocked(page):
+                logger.error(
+                    f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+                return "IP_BLOCKED"
             logger.error("[SEARCH] Could not solve Cloudflare challenge (timed out)")
             return "CHALLENGE_FAILED"
         logger.info("[SEARCH] Waiting for page to settle after CAPTCHA solve...")
         await wait_for_any(page, FORM_READY_SELECTOR, timeout=15000)
-        if await is_cloudflare_challenge(page):
+        # Poll rather than check once: the challenge reloads the page as it
+        # passes, so an immediate check still sees the interstitial.
+        if not await wait_for_challenge_to_clear(page, 45):
+            if await is_blocked_or_soft_blocked(page):
+                logger.error(f"[SEARCH] The challenge will not clear for this IP — "
+                             f"{block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+                return "IP_BLOCKED"
             logger.error("[SEARCH] Still on challenge page after solving")
             return "CHALLENGE_FAILED"
 
@@ -354,83 +496,90 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning("[SEARCH] Blocked after search submission")
         return None
 
-    # Step 7b: The site's own validation rejected the input.
-    site_error = await site_error_message(page, SITE_ERROR_SELECTOR)
-    if site_error:
-        logger.error(f"[SEARCH] Site rejected the search input: {site_error} "
-                     f"(street={address!r}, city/state={city_state!r})")
-        return "INPUT_ERROR"
-
-    # Step 7c: Confirm we actually landed on the results page for OUR address.
+    # Step 7b: Confirm we actually landed on the results page for OUR address.
     # search('SearchByAddress') navigates to /address/<street>/<city>/<state>, so
-    # the URL is the receipt that our data was what got searched. If the click
-    # never navigated (or went somewhere else), go there directly.
+    # the URL is the receipt that our data was what got searched.
+    #
+    # The site-error check lives *inside* this branch on purpose: results pages
+    # can carry their own visible .alert banners, and treating one of those as a
+    # rejected input would mark a perfectly good row INPUT_ERROR. An input
+    # rejection keeps us on the search page — i.e. exactly the case where the URL
+    # does not carry our query.
     if not cyber_url_carries_query(page.url, address, city, state):
-        target_url = cyber_address_url(address, city, state,
-                                       base=CYBER_TARGET_URL.rstrip("/"))
-        logger.warning(f"[SEARCH] Search did not land on the address results page "
-                       f"(at {page.url}) — navigating to {target_url}")
-        try:
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=page_timeout)
-        except Exception as e:
-            logger.error(f"[SEARCH] Direct address URL failed to load: {e}")
-            return None
-        if await is_cloudflare_challenge(page):
-            if not await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout):
-                return "CHALLENGE_FAILED"
-        if not cyber_url_carries_query(page.url, address, city, state):
-            logger.error(f"[SEARCH] The site would not accept this address "
-                         f"(landed on {page.url}) — recording an input error.")
+        site_error = await site_error_message(page, SITE_ERROR_SELECTOR)
+        if site_error:
+            logger.error(f"[SEARCH] Site rejected the search input: {site_error} "
+                         f"(street={address!r}, city/state={city_state!r})")
             return "INPUT_ERROR"
+        landed = await _goto_address_results(page, address, city, state, settings)
+        if landed == "FAILED":
+            return None
+        if landed != "OK":
+            return landed
         await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
+
+    # Step 7c-ii: A unit number ("… #260") cannot survive this site's URL scheme
+    # — its own handler puts the street in the path unescaped, so everything from
+    # the "#" onward becomes a fragment and the server only ever sees the prefix.
+    # Retry at building level rather than reporting a failure we know is
+    # structural; the row is still scored against the target name.
+    if (await is_no_results_page(page)) and has_unit_designator(address):
+        building = strip_unit_designator(address)
+        logger.warning(f"[SEARCH] No results for {address!r} — this site cannot search a "
+                       f"unit number, retrying at building level: {building!r}")
+        landed = await _goto_address_results(page, building, city, state, settings)
+        if landed == "OK":
+            await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
 
     # Step 7d: Genuinely empty result set
     if await is_no_results_page(page):
         logger.info("[SEARCH] Site reports no results for this address")
         return "NO_RESULTS"
 
-    # Step 8: Look for result links and click the best matching name
+    # Step 8: Score the person cards and open the best-matching one.
+    #
+    # Two traps in this page, both verified against the live results HTML:
+    #   - The FIRST .card.card-hover is the "Current Address Property Summary"
+    #     (bedrooms, year built, …), not a person — so cards are filtered to
+    #     those that actually carry a VIEW DETAILS button.
+    #   - Each person card also links to their relatives and associates, all
+    #     /detail/ URLs (classes "relative"/"associate"). Taking the card's first
+    #     <a> would open a relative's profile, so only the .btn-primary VIEW
+    #     DETAILS link counts as that card's own profile.
     match_score = None
     try:
-        await page.wait_for_selector('.result-card, .person-card, .search-result, article.result',
-                                    timeout=10000)
-    except Exception:
-        logger.warning("[SEARCH] No clear result cards found, proceeding anyway.")
-
-    # Try to find and click a result
-    try:
-        result_cards = page.locator('.result-card, .person-card, .search-result, article.result')
-        count = await result_cards.count()
+        cards = page.locator(PERSON_CARD_SELECTOR)
+        count = await cards.count()
+        total = ""
+        try:
+            label = page.locator(TOTAL_RESULTS_SELECTOR).first
+            if await label.count() > 0:
+                total = " ".join((await label.inner_text()).split())
+        except Exception:
+            pass
+        logger.info(f"[SEARCH] Results page: {count} person card(s)"
+                    + (f" — {total}" if total else ""))
 
         if count == 0:
-            # Try alternate selectors for links
-            result_link = page.locator(
-                'a[href*="/person/"], a[href*="/results?"], a.search-result-link'
-            ).first
-            if await result_link.is_visible(timeout=el_timeout):
-                await result_link.click()
-                await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
-                await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
-                logger.info("[SEARCH] Clicked first result link (fallback)")
+            logger.warning("[SEARCH] No person cards on the results page — "
+                           "extracting from the current page instead.")
         else:
-            best_score = -1
-            best_link = None
-            best_name = ""
+            best_score, best_link, best_name = -1, None, ""
             for i in range(count):
-                card = result_cards.nth(i)
-                # Try to find name in card
-                name_locator = card.locator('h3, h4, .name, .person-name, [class*="name"]')
+                card = cards.nth(i)
+                name_locator = card.locator(CARD_NAME_SELECTOR)
                 if await name_locator.count() > 0:
                     card_name = await name_locator.first.inner_text()
                 else:
                     card_name = await card.inner_text()
-                card_name = card_name.replace('\n', ' ').strip()
+                # Card headings carry "Age: 28" on following lines — keep the
+                # first line, which is the name.
+                card_name = card_name.split("\n")[0].strip()
 
                 final_score = score_name_match(target_name, card_name)
                 if final_score > best_score:
                     best_score = final_score
-                    link = card.locator('a').first
-                    best_link = link
+                    best_link = card.locator(CARD_DETAIL_LINK_SELECTOR).first
                     best_name = card_name
 
             logger.info(f"[SEARCH] Best match: '{best_name}' with score {best_score:.2f} "
@@ -440,11 +589,18 @@ async def search_property(page, target_name, address, city, state, settings) -> 
                 logger.warning(f"[SEARCH] Score {match_score:.2f} is below min_match_score "
                                f"({settings.min_match_score}) — result flagged LOW_CONFIDENCE")
 
-            if best_link and await best_link.is_visible():
-                await best_link.click()
+            if best_link is not None and await best_link.count() > 0:
+                await click_button(best_link, el_timeout, f"VIEW DETAILS for {best_name!r}")
                 await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
                 await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
-                logger.info(f"[SEARCH] Clicked best matching link for '{best_name}'")
+                logger.info(f"[SEARCH] Opened the profile for '{best_name}'")
+                if await is_cloudflare_challenge(page):
+                    if not await wait_for_manual_captcha_solve(
+                            page, settings.captcha_solve_timeout):
+                        return "CHALLENGE_FAILED"
+            else:
+                logger.warning(f"[SEARCH] Card for '{best_name}' has no VIEW DETAILS link — "
+                               "extracting from the results page instead.")
     except Exception as e:
         logger.warning(f"[SEARCH] Error finding/clicking results: {e}")
 
