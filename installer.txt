@@ -1,0 +1,60 @@
+============================================================
+  How to build TPS-Scraper.exe with PyInstaller
+============================================================
+
+PREREQUISITES (one time)
+------------------------------------------------------------
+1. Set up the environment (creates .venv and installs deps):
+
+       setup.bat
+
+2. Install the build tool (PyInstaller) into that environment:
+
+       .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+   (or just: .venv\Scripts\python.exe -m pip install "pyinstaller>=6.0")
+
+
+BUILD THE EXE
+------------------------------------------------------------
+Recommended — use the ready-made spec file (bundles the Playwright
+Node driver, builds a single windowed .exe):
+
+    .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean tps_scraper.spec
+
+Output:  dist\TPS-Scraper.exe
+
+Or simply double-click:  build_exe.bat   (does the two steps above)
+
+
+ONE-LINER (without the spec file)
+------------------------------------------------------------
+If you ever need to rebuild without tps_scraper.spec, this is the
+equivalent command:
+
+    .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean ^
+        --name TPS-Scraper ^
+        --onefile ^
+        --windowed ^
+        --collect-all playwright ^
+        --collect-all openpyxl ^
+        run_scraper.py
+
+Notes:
+  * --windowed  -> no black console window (the GUI shows its own log).
+  * --onefile   -> a single distributable .exe.
+  * --collect-all playwright -> bundles Playwright's Node driver, which is
+    how the app talks to the user's real Chrome over CDP. (Chromium itself
+    is NOT bundled; the scraper drives the user's installed Chrome.)
+  * The ^ characters are line-continuations for Windows CMD. In PowerShell
+    use a backtick ` instead, or just put it all on one line.
+
+
+GIVING THE EXE TO THE CLIENT
+------------------------------------------------------------
+1. Send dist\TPS-Scraper.exe plus a copy of input.csv (same folder).
+2. First launch only: a .chrome-profile folder is created next to the
+   .exe. The client must install the NopeCHA extension and log into
+   truepeoplesearch.com once in that profile (that is how CAPTCHAs get
+   solved). results.csv / results.xlsx / scraper.log are written next
+   to the .exe.

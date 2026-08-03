@@ -35,7 +35,10 @@ install) or the `tps-scraper` entry point (after `pip install .`).
 - `cli.py` — argparse, run orchestration, logging setup, xlsx export trigger. Entry point: `main()`.
 - `chrome.py` — Chrome discovery (`find_chrome_executable`, `default_user_data_dir`) + the kill/launch/CDP-ready lifecycle.
 - `vpn.py` — VPN gate (public IP, baseline file, the pure `evaluate_vpn`, and the interactive `ensure_vpn`).
-- `browser_search.py` — the async search flow (`search_property`) and page-state detectors (`is_cloudflare_challenge`, `is_no_results_page`, `is_blocked`, `wait_for_*`).
+- `browser_search.py` — the async TPS search flow (`search_property`) and page-state detectors (`is_cloudflare_challenge`, `is_no_results_page`, `is_blocked`, `wait_for_*`).
+- `cyber_search.py` / `cyber_extractor.py` — the same two roles for cyberbackgroundchecks.com (`--source cyber`). The flows are deliberately parallel, but the selectors and submit semantics are entirely different — see "Filling the search form" below.
+- `form_input.py` — pure helpers for search input: `city_state_query`, `check_fields_landed`, `address_fields_landed`, and the per-site URL builders/verifiers (`tps_address_url`, `tps_url_carries_query`, `cyber_address_path`, `cyber_url_carries_query`).
+- `form_fill.py` — the async fill primitives shared by both flows (`first_visible`, `fill_input`, `click_button`, `read_values`, `site_error_message`).
 - `extractor.py` — profile-page parsing (JSON-LD first, HTML fallback).
 - `records.py` — `OUTPUT_FIELDNAMES` (canonical output column order), `STATUS_*`, `make_status_record`, `display_record`, and the pure `score_name_match`.
 - `storage.py` — input CSV reading, results CSV read/write (resume), and `export_xlsx`.
@@ -48,6 +51,57 @@ Tests live in `tests/` (pytest + pytest-asyncio); `tests/conftest.py` has a `Fak
 The defining design decision: the scraper does **not** use Playwright's own Chromium. Instead it relaunches a real Chrome with `--remote-debugging-port=9222` and connects via `connect_over_cdp`, preserving the profile's cookies and the **NopeCHA extension**, which is how CAPTCHAs get solved — there is no CAPTCHA-solving API. The browser is intentionally never closed at the end of a run.
 
 **Dedicated profile + scoped kill.** `Settings.user_data_dir` defaults to a project-local `.chrome-profile/` dir (config.py `_default_user_data_dir`), *not* the user's everyday `Chrome\User Data`. On launch we must close any Chrome already holding that user-data dir's lock (Chrome ignores the debugging-port flag otherwise), but `kill_project_chrome(user_data_dir)` scopes the kill to **only** the processes whose command line uses that dir — the user's other Chrome windows stay open. The matching is done by the pure, unit-tested `_pids_using_user_data_dir(processes, user_data_dir)` over a CIM process list (`_chrome_processes`). A brand-new `.chrome-profile/` is created on first run, with a one-time-setup warning to install NopeCHA + log in (the profile is empty otherwise). Override `--user-data-dir` (or `WEB_CRAWLER_USER_DATA_DIR`) to share your real profile instead. `default_user_data_dir()` still resolves the everyday `Chrome\User Data` path and is used as a fallback.
+
+### Filling the search form (the #1 source of bogus "no results")
+
+Both homepages keep **several copies of their search form in one page** — a
+desktop set and mobile set, plus sibling Name/Phone/Address/Email tabs whose
+inputs share names and placeholders. A page-wide `.first` locator therefore
+resolves to a *hidden* box (fill hangs until timeout) or to *another tab's* box
+(the search runs on the wrong criteria and the site answers "no results"). Rules
+that follow from that, and from each site's own submit JS:
+
+- **Always scope to the visible address panel**, never `.first`. Use
+  `form_fill.first_visible`, which scans for the copy the user can actually see.
+- **Never press Escape to close a typeahead.** The widget's Escape handler
+  restores the value it remembers from before the programmatic `fill()` — i.e.
+  the empty string — which silently emptied TPS's city box on every row.
+  `form_fill.fill_input` blurs instead.
+- **Read the boxes back and compare** (`form_input.check_fields_landed`) before
+  submitting, and **verify the resulting URL** carries the searched address
+  (`tps_url_carries_query` / `cyber_url_carries_query`). If either check fails
+  the flow returns the `"INPUT_ERROR"` sentinel instead of submitting or
+  believing a "no results" page.
+- Re-derive selectors with `python tools/dump_search_form.py --source {tps,cyber}`
+  when a site changes: it drives the project Chrome (both sites 403 plain HTTP
+  clients) and prints every input with its visibility, enclosing form, and the
+  tab that reveals it.
+
+Site specifics, verified live:
+
+| | truepeoplesearch | cyberbackgroundchecks |
+|---|---|---|
+| Address tab | `#searchTypeAddress-d` (a `<span class="search-type" data-search-type="address">`, jQuery-bound, no onclick) | navigate to `/address` (the pills are plain links, no `data-toggle`) |
+| Street / location inputs | `input[name="StreetAddress"]` / `input[name="CityStateZip"]`, scoped to `.search-form-address` | `#SearchCriteriaViewModel_AddressLine1` / `#SearchByAddress_AddressLine2` (the latter has **no** name attribute) |
+| Submit | the panel's own `#btnSubmit-d-addr` | `#button-search-by-address` (there is **no `<form>`** on the page at all) |
+| Results URL | `/resultaddress?streetaddress=…&citystatezip=…` | `/address/<street>/<city>/<state>` |
+| Inline error | `.error-message` | `.alert` |
+
+`clickSearchTypeButton('address')` — the global the old code called — only
+switches the **mobile** form (`clickSearchType(type, $('#searchTypesMobile'), …)`),
+so on a desktop window it left the address panel closed. Cyber's
+`search('SearchByAddress')` splits the location field on a comma, so it **must**
+be sent as "City, State" (`form_input.city_state_query`) or the site rejects the
+search as invalid.
+
+### Chrome profile resolution
+
+`Settings.profile_dir` names a profile *inside* `user_data_dir`. Chrome silently
+creates an empty profile for a name that doesn't exist — which drops the NopeCHA
+extension and every cookie, so CAPTCHAs can never be solved and every row fails
+with nothing in the log naming the cause. `chrome.resolve_profile_dir` therefore
+substitutes an existing profile (Chrome's own `last_used` → `Default` → the only
+one present) and logs the swap; `pick_profile_dir` is its pure, unit-tested core.
 
 ### VPN gate (baseline-IP method)
 

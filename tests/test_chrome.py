@@ -9,6 +9,7 @@ from web_crawler.chrome import (
     _pids_using_user_data_dir,
     default_user_data_dir,
     find_chrome_executable,
+    pick_profile_dir,
 )
 
 
@@ -89,3 +90,38 @@ def test_pids_empty_when_none_match():
 def test_pids_tolerate_missing_commandline():
     procs = [{"ProcessId": 1, "CommandLine": None}, {"ProcessId": 2}]
     assert _pids_using_user_data_dir(procs, _PROJECT_DIR) == []
+
+
+# ── pick_profile_dir ────────────────────────────────────────
+# Launching a profile name that doesn't exist makes Chrome create an empty one,
+# silently dropping the NopeCHA extension and every cookie — so every CAPTCHA
+# waits out its timeout. These pin the substitution rules.
+def test_pick_profile_dir_keeps_the_requested_profile_when_it_exists():
+    assert pick_profile_dir("Profile 11", ["Default", "Profile 11"]) == "Profile 11"
+
+
+def test_pick_profile_dir_falls_back_to_chromes_last_used():
+    # The real case found in .chrome-profile: config asked for "Profile 11" but
+    # only "Profile" exists, and it holds NopeCHA.
+    assert pick_profile_dir("Profile 11", ["Profile"], last_used="Profile") == "Profile"
+
+
+def test_pick_profile_dir_prefers_default_when_last_used_is_unknown():
+    assert pick_profile_dir("Profile 11", ["Default", "Profile 3"]) == "Default"
+
+
+def test_pick_profile_dir_uses_the_only_profile_present():
+    assert pick_profile_dir("Profile 11", ["Profile 7"]) == "Profile 7"
+
+
+def test_pick_profile_dir_ignores_a_last_used_that_is_gone():
+    assert pick_profile_dir("Profile 11", ["Default"], last_used="Profile 9") == "Default"
+
+
+def test_pick_profile_dir_keeps_request_when_nothing_exists():
+    # First run: no profiles yet, so the requested name is created as-is.
+    assert pick_profile_dir("Profile 11", []) == "Profile 11"
+
+
+def test_pick_profile_dir_keeps_request_when_choice_is_ambiguous():
+    assert pick_profile_dir("Profile 11", ["Profile 3", "Profile 7"]) == "Profile 11"

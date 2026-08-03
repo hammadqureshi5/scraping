@@ -3,3 +3,7 @@
  python -m web_crawler --input input.csv --proxy avtxwbpt:akl09gc5uuo3@31.59.20.176:6754 --start 10 --end 50 --skip-vpn-check --resume
 
  python -m web_crawler --input input.csv --proxy http://avtxwbpt:akl09gc5uuo3@31.56.127.193:7684 --start 10 --end 50 --skip-vpn-check --retry-failed
+
+ python -m web_crawler --input input.csv --proxy avtxwbpt:akl09gc5uuo3@31.56.127.193:7684 --start 100 --end 200 --skip-vpn-check --source cyber
+
+ python -m web_crawler --input input.csv --proxy http://hammad11:hammad11@191.96.254.138:6185 --start 100 --end 200 --skip-vpn-check --source tps

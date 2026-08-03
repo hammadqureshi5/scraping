@@ -13,6 +13,13 @@ import asyncio
 import logging
 
 from web_crawler.extractor import extract_profile_data
+from web_crawler.form_fill import (
+    click_button, fill_input, first_visible, read_values, site_error_message,
+)
+from web_crawler.form_input import (
+    address_fields_landed,  # noqa: F401 — re-exported: the flow's boolean view of a good fill
+    check_fields_landed, city_state_query, tps_address_url, tps_url_carries_query,
+)
 from web_crawler.records import (
     STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, score_name_match,
 )
@@ -21,9 +28,33 @@ logger = logging.getLogger(__name__)
 
 # Selector that indicates the address search form has loaded and is usable.
 FORM_READY_SELECTOR = (
-    '#StreetAddress, input[name="StreetAddress"], '
-    '#searchAddress-tab, input[placeholder*="Address" i]'
+    'input[name="StreetAddress"], input[name="Name"], '
+    '#searchTypes, input[placeholder*="Address" i]'
 )
+
+# ── The homepage's search widgets (verified against the live markup) ─────────
+# The page ships FIVE sibling panels (Name / Phone / Address / Email /
+# Neighbors) inside one <form id="searchForm-d">, plus two more complete copies
+# for the mobile layouts (#searchForm-m). Address panels are the ones with the
+# .search-form-address class — note that the *Neighbors* panel also contains an
+# input[name="StreetAddress"], which is why every locator below is scoped to the
+# address panel instead of using a page-wide `.first`.
+ADDRESS_PANEL_SELECTOR = '.search-form-address'
+STREET_INPUT_SELECTOR = 'input[name="StreetAddress"]'
+CITY_INPUT_SELECTOR = 'input[name="CityStateZip"]'
+# The desktop search-type switcher: <span id="searchTypeAddress-d"
+# class="search-type-addr search-type" data-search-type="address">. These are
+# spans with jQuery-bound handlers (no onclick attribute), and the selected one
+# is marked with .search-type-selected — which is also what the site's
+# submitForm() reads to decide it should search by address.
+ADDRESS_TAB_SELECTOR = (
+    '#searchTypeAddress-d, #searchTypeAddress-m, '
+    '[data-search-type="address"], .search-type-addr, '
+    'button[onclick*="clickSearchTypeButton(\'address\')"]'
+)
+ADDRESS_TAB_ACTIVE_SELECTOR = '.search-type-addr.search-type-selected'
+# The site's own inline validation message (e.g. "Street address is required").
+SITE_ERROR_SELECTOR = '.error-message'
 # Selector that indicates a results list or a profile detail page has loaded.
 RESULTS_READY_SELECTOR = '.card, .person-detail, .result-item'
 # Selector that indicates a profile detail page (the page we extract from) loaded.
@@ -176,14 +207,17 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     """Core scraping logic: navigate, fill form, submit, extract data.
 
     Returns an extracted data dict (with 'Status' and 'Match Score' set), or one
-    of the sentinel strings "CHALLENGE_FAILED" / "NO_RESULTS", or None on failure.
+    of the sentinel strings "CHALLENGE_FAILED" / "NO_RESULTS" / "INPUT_ERROR",
+    or None on failure. "INPUT_ERROR" specifically means the search data could
+    not be placed into the site's address form (or the site rejected it), so the
+    row's outcome says nothing about whether the person exists.
     """
     from web_crawler.config import TARGET_URL
 
     page_timeout = settings.page_load_timeout
     el_timeout = settings.element_timeout
 
-    city_state = f"{city}, {state}"
+    city_state = city_state_query(city, state)
     logger.info(f"[SEARCH] Looking up: {target_name} at {address}, {city_state}")
 
     # Step 1: Navigate to the homepage
@@ -213,93 +247,45 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning("[SEARCH] Page is blocked (403/Forbidden)")
         return None
 
-    # Step 4: Switch to the Address search type.
+    # Step 4: Switch to the Address search type, then fill and submit that panel.
     #
-    # The homepage toggles search type via the site's own JS function
-    # ``clickSearchTypeButton('address')`` wired to the Address button's
-    # onclick. That button can be reported "not visible" by Playwright (it sits
-    # in a layout where the visibility heuristic fails), so a plain .click()
-    # times out and the form is left in Name mode — which makes the search fail
-    # with "Street address ... is required". We therefore (1) prefer the
-    # onclick-based selector with a forced click, then (2) fall back to calling
-    # the site's function directly, and only proceed once the street field is
-    # actually present.
-    address_active = False
-    try:
-        address_btn = page.locator(
-            'button[onclick*="clickSearchTypeButton(\'address\')"], '
-            '#searchAddress-tab, [data-tab="address"], '
-            'a:has-text("Address"), button:has-text("Address")'
-        ).first
-        # force=True bypasses the visibility/stability checks that were timing out.
-        await address_btn.click(timeout=el_timeout, force=True)
-        address_active = await wait_for_any(
-            page, '#StreetAddress, input[name="StreetAddress"]', timeout=el_timeout
-        )
-        if address_active:
-            logger.info("[SEARCH] Switched to Address search (button click)")
-    except Exception as e:
-        logger.debug(f"[SEARCH] Address button click did not take: {e}")
-
-    if not address_active:
-        # Fallback: invoke the site's own toggle function directly.
-        try:
-            await page.evaluate("clickSearchTypeButton('address')")
-            address_active = await wait_for_any(
-                page, '#StreetAddress, input[name="StreetAddress"]', timeout=el_timeout
-            )
-            if address_active:
-                logger.info("[SEARCH] Switched to Address search (JS fallback)")
-        except Exception as e:
-            logger.debug(f"[SEARCH] JS address-toggle fallback failed: {e}")
-
-    if not address_active:
+    # Everything about this step is dictated by the live markup (see
+    # tools/dump_search_form.py, which prints it): the Address panel starts at
+    # display:none, four *other* panels in the same form also contain
+    # input[name="StreetAddress"]/[name="CityStateZip"], and the site's
+    # submitForm() picks the search type from which .search-type span carries
+    # .search-type-selected. So the tab must really be activated, and the fill
+    # must be scoped to the visible address panel.
+    if not await activate_address_tab(page, el_timeout):
         logger.warning(
-            "[SEARCH] Could not confirm Address search mode — the street field "
-            "is not present; the search may fail or run in the wrong mode."
-        )
+            "[SEARCH] Could not switch the homepage to Address mode — "
+            "falling back to the site's own address-results URL.")
+        return await search_by_address_url(page, target_name, address, city, state, settings)
 
-    # Step 5: Fill in the address fields
-    try:
-        street_field = page.locator(
-            '#StreetAddress, input[name="StreetAddress"], '
-            'input[placeholder*="Street" i], input[placeholder*="Address" i]'
-        ).first
-        await street_field.fill("")
-        await street_field.fill(address)
-        logger.info(f"[SEARCH] Filled street: {address}")
+    filled = await fill_address_form(page, address, city, state, el_timeout)
+    if filled != "OK":
+        # Every attempt to type into the right boxes failed. Do NOT submit: an
+        # empty/wrong form returns the site's "no results" page, which would be
+        # recorded as fact. Report it as an input error instead.
+        logger.error(f"[SEARCH] {filled}")
+        return "INPUT_ERROR"
 
-        city_field = page.locator(
-            '#CityStateZip, input[name="CityStateZip"], '
-            'input[placeholder*="City" i], input[placeholder*="Location" i]'
-        ).first
-        await city_field.fill("")
-        await city_field.fill(city_state)
-        logger.info(f"[SEARCH] Filled city/state: {city_state}")
-    except Exception as e:
-        logger.error(f"[SEARCH] Could not fill form fields: {e}")
-        return None
+    # Step 5: Submit the address panel's own button (#btnSubmit-d-addr). A
+    # page-wide button[type=submit] would hit the Name panel's button, which
+    # submits the *name* search with an empty name.
+    if not await submit_address_form(page, el_timeout):
+        logger.warning("[SEARCH] Address submit button was unusable — "
+                       "navigating to the address-results URL directly.")
+        return await search_by_address_url(page, target_name, address, city, state, settings)
 
-    # Step 6: Submit the search
-    try:
-        submit_btn = page.locator(
-            '#btnSubmit, button[type="submit"], '
-            'input[type="submit"], button:has-text("Search")'
-        ).first
-        await submit_btn.click(timeout=el_timeout)
-        logger.info("[SEARCH] Submitted search")
-    except Exception as e:
-        logger.error(f"[SEARCH] Could not click submit: {e}")
-        return None
-
-    # Step 7: Wait for results page
+    # Step 6: Wait for results page
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
         await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
     except Exception as e:
         logger.warning(f"[SEARCH] Timeout waiting for results: {e}")
 
-    # Step 8: Post-search Cloudflare or blocks
+    # Step 7: Post-search Cloudflare or blocks
     if await is_cloudflare_challenge(page):
         logger.info("[SEARCH] Post-search Cloudflare challenge — waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
@@ -311,12 +297,212 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning("[SEARCH] Blocked after search submission")
         return None
 
-    # Step 8b: Genuinely empty result set — record NOT_FOUND, never retry.
+    # Step 8: The site rejected what we typed (e.g. "Street address is required").
+    site_error = await site_error_message(page, SITE_ERROR_SELECTOR)
+    if site_error:
+        logger.error(f"[SEARCH] Site rejected the search input: {site_error}")
+        return "INPUT_ERROR"
+
+    # Step 9: Prove the page we're on actually searched OUR address. The submit
+    # is a GET to /resultaddress?streetaddress=…&citystatezip=…, so the URL is
+    # the receipt: if our values aren't in it, the form submitted stale or empty
+    # criteria and any "no results" here would be meaningless. Retry once by
+    # navigating to that URL ourselves.
+    if not tps_url_carries_query(page.url, address, city, state):
+        logger.warning(f"[SEARCH] Results URL does not carry the searched address "
+                       f"({page.url}) — retrying via the direct address URL.")
+        return await search_by_address_url(page, target_name, address, city, state, settings)
+
+    return await process_results_page(page, target_name, settings)
+
+
+async def activate_address_tab(page, el_timeout: int) -> bool:
+    """Put the homepage's search widget into Address mode.
+
+    The Address panel is ``display:none`` until its search-type control is
+    clicked, and its street box is what everything else depends on. Two things
+    make this less trivial than one click:
+
+    - The controls are ``<span class="search-type" data-search-type="address">``
+      elements with jQuery-bound handlers and NO onclick attribute, so the old
+      ``button[onclick*="clickSearchTypeButton('address')"]`` selector matched
+      only the mobile-layout buttons — which live in a ``d-sm-none`` container
+      and are never visible on a desktop window.
+    - ``clickSearchTypeButton('address')`` (the site's own global) is
+      *mobile-only*: it calls ``clickSearchType(type, $('#searchTypesMobile'),
+      …)``. Calling it on a desktop window switches the hidden mobile form and
+      leaves the desktop panel closed — which is exactly how the street field
+      ended up "not visible" for 30s and every row failed.
+
+    So: click the visible search-type control, then confirm the address panel's
+    street box is actually visible. Falls back to the site's mobile toggle for
+    narrow windows. Returns False if Address mode can't be confirmed.
+    """
+    tab = await first_visible(page, ADDRESS_TAB_SELECTOR, timeout=el_timeout)
+    if tab is not None:
+        try:
+            await tab.click(timeout=el_timeout)
+            if await _address_panel_ready(page, el_timeout):
+                logger.info("[SEARCH] Switched to Address search (tab click)")
+                return True
+        except Exception as e:
+            logger.debug(f"[SEARCH] Address tab click did not take: {e}")
+
+    # Fallback for the mobile layout, where the switcher is a real button wired
+    # to the site's own global.
+    try:
+        await page.evaluate("clickSearchTypeButton('address')")
+        if await _address_panel_ready(page, el_timeout):
+            logger.info("[SEARCH] Switched to Address search (mobile JS toggle)")
+            return True
+    except Exception as e:
+        logger.debug(f"[SEARCH] Mobile address-toggle fallback failed: {e}")
+
+    return False
+
+
+async def _address_panel_ready(page, el_timeout: int) -> bool:
+    """True once a *visible* street box exists inside an address panel."""
+    deadline = max(1, el_timeout // 500)
+    for _ in range(deadline):
+        panel = await _visible_address_panel(page, timeout=500)
+        if panel is not None:
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
+async def _visible_address_panel(page, timeout: int = 5000):
+    """The address panel the user can actually see, or None.
+
+    Scoping to this panel is the whole point: ``.search-form-address`` excludes
+    the Neighbors panel (which also has an ``input[name="StreetAddress"]``) and
+    picking the *visible* one excludes the mobile copies."""
+    panels = page.locator(ADDRESS_PANEL_SELECTOR)
+    try:
+        count = await panels.count()
+    except Exception:
+        return None
+    for i in range(count):
+        panel = panels.nth(i)
+        street = await first_visible(panel, STREET_INPUT_SELECTOR, timeout=timeout)
+        if street is not None:
+            return panel
+    return None
+
+
+async def fill_address_form(page, address, city, state, el_timeout: int) -> str:
+    """Type the address into the visible Address panel; return "OK" or a reason.
+
+    Fills, reads both boxes back, and compares against what we meant to type.
+    A mismatch is re-filled once (the typeahead occasionally rewrites a box
+    mid-keystroke) and, if it still doesn't match, returned as an error string
+    naming the offending field and its actual content — the caller turns that
+    into an INPUT_ERROR row rather than submitting a form we know is wrong.
+    """
+    city_state = city_state_query(city, state)
+    expected = {"Street Address": address, "City/State": city_state}
+
+    panel = await _visible_address_panel(page, timeout=el_timeout)
+    if panel is None:
+        return ("Address panel is not visible — cannot type the address "
+                "(the page may have changed or a challenge is showing).")
+
+    street_field = await first_visible(panel, STREET_INPUT_SELECTOR, timeout=el_timeout)
+    city_field = await first_visible(panel, CITY_INPUT_SELECTOR, timeout=el_timeout)
+    if street_field is None or city_field is None:
+        return (f"Address panel is missing an input "
+                f"(street box found: {street_field is not None}, "
+                f"city box found: {city_field is not None}) — selectors may be stale.")
+
+    fields = {"Street Address": street_field, "City/State": city_field}
+    problems = []
+    # Second pass leaves the dropdown alone, in case dismissing it is what
+    # emptied a box (the typeahead widgets are touchy about programmatic fills).
+    for attempt, dismiss in ((1, "blur"), (2, "none")):
+        await fill_input(street_field, address, "Street Address", dismiss=dismiss)
+        await fill_input(city_field, city_state, "City/State", dismiss=dismiss)
+        actual = await read_values(fields)
+        problems = check_fields_landed(expected, actual)
+        if not problems:
+            logger.info(f"[SEARCH] Filled street box: {address!r}")
+            logger.info(f"[SEARCH] Filled city/state box: {city_state!r}")
+            return "OK"
+        logger.warning(f"[SEARCH] Address form did not fill as expected on attempt "
+                       f"{attempt}: {'; '.join(problems)}")
+
+    return ("Could not put the search data into the right boxes: "
+            + "; ".join(problems))
+
+
+async def submit_address_form(page, el_timeout: int) -> bool:
+    """Click the address panel's own submit button (#btnSubmit-d-addr).
+
+    Scoped to the panel on purpose: a page-wide ``button[type=submit]`` resolves
+    to the Name panel's button, which submits a name search with an empty name.
+    """
+    panel = await _visible_address_panel(page, timeout=el_timeout)
+    if panel is None:
+        return False
+    button = await first_visible(panel, 'button[type="submit"], input[type="submit"]',
+                                timeout=el_timeout)
+    if button is None:
+        return False
+    if await click_button(button, el_timeout, "the address submit button"):
+        logger.info("[SEARCH] Submitted the address search")
+        return True
+    return False
+
+
+async def search_by_address_url(page, target_name, address, city, state,
+                                settings) -> dict | None:
+    """Fallback path: go straight to the URL the site's own submit builds.
+
+    ``submitForm()`` turns an address search into a plain GET of
+    ``/resultaddress?streetaddress=…&citystatezip=…``, so navigating there is the
+    same request the button would have made — just without depending on the
+    homepage's tab JS. Used when the Address panel can't be revealed or filled;
+    logged as a warning so a permanent markup change is still visible.
+    """
+    from web_crawler.config import TARGET_URL
+
+    url = tps_address_url(address, city, state, base=TARGET_URL.rstrip("/"))
+    logger.info(f"[SEARCH] Searching via direct address URL: {url}")
+    try:
+        await page.goto(url, wait_until="domcontentloaded",
+                        timeout=settings.page_load_timeout)
+    except Exception as e:
+        logger.error(f"[SEARCH] Direct address URL failed to load: {e}")
+        return None
+
+    if await is_cloudflare_challenge(page):
+        if not await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout):
+            return "CHALLENGE_FAILED"
+    if await is_blocked(page):
+        logger.warning("[SEARCH] Blocked on the direct address URL")
+        return None
+    if not tps_url_carries_query(page.url, address, city, state):
+        logger.error(f"[SEARCH] The site did not accept the address query "
+                     f"(landed on {page.url}) — recording an input error.")
+        return "INPUT_ERROR"
+
+    await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=settings.element_timeout)
+    return await process_results_page(page, target_name, settings)
+
+
+async def process_results_page(page, target_name, settings) -> dict | None:
+    """Shared tail of both search paths: pick the best result card, open it, and
+    extract the profile. Assumes the page already holds address-search results
+    for the row being processed."""
+    page_timeout = settings.page_load_timeout
+    el_timeout = settings.element_timeout
+
+    # Genuinely empty result set — record NOT_FOUND, never retry.
     if await is_no_results_page(page):
         logger.info("[SEARCH] Site reports no results for this address")
         return "NO_RESULTS"
 
-    # Step 9: Look for result links and click the best matching name
+    # Look for result links and click the best matching name
     match_score = None  # stays None when we never scored a card (direct detail page)
     try:
         try:
@@ -386,7 +572,7 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     except Exception:
         logger.info("[SEARCH] No clickable results, extracting from current page")
 
-    # Step 10: Extract profile data
+    # Extract profile data
     data = await extract_profile_data(page)
     if isinstance(data, dict):
         if match_score is not None:

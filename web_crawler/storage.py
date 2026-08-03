@@ -23,13 +23,16 @@ logger = logging.getLogger(__name__)
 
 # ── Input CSV ───────────────────────────────────────────────
 def _find_column(header: list, must_contain: str, prefer: str = None,
-                 avoid: str = None, default: int = None):
+                 avoid: str = None, default: int = None, after: int = None):
     """Return the index of the best-matching header column.
 
     Matches columns whose (lowercased) name contains ``must_contain``. When
     several match, a column also containing ``prefer`` wins (e.g. prefer
     'property' over 'mailing'); columns containing ``avoid`` are dropped from
-    the pool. Falls back to ``default`` if nothing matches.
+    the pool. ``after`` keeps only columns positioned strictly after that index
+    — used to locate the mailing block's City/State by position when their
+    headers are misspelled (e.g. 'Maul City') and can't be matched by name.
+    Falls back to ``default`` if nothing matches.
 
     Positional parsing is used (not csv.DictReader) because the real input file
     has blank, duplicated headers — the target-name column has an empty header —
@@ -37,6 +40,8 @@ def _find_column(header: list, must_contain: str, prefer: str = None,
     candidates = [i for i, c in enumerate(header) if must_contain in c.lower()]
     if avoid:
         candidates = [i for i in candidates if avoid not in header[i].lower()]
+    if after is not None:
+        candidates = [i for i in candidates if i > after]
     if not candidates:
         return default
     if prefer:
@@ -61,12 +66,21 @@ def read_input_csv(path: str) -> list:
         logger.info(f"[INPUT] CSV Header: {header}")
 
         name_idx = _find_column(header, "name", avoid="agent", default=0)
-        addr_idx = _find_column(header, "addres", prefer="property", default=1)
-        city_idx = _find_column(header, "city", prefer="property", default=2)
+        addr_idx = _find_column(header, "addres", prefer="property", avoid="mail", default=1)
+        city_idx = _find_column(header, "city", prefer="property", avoid="maul", default=2)
         state_idx = _find_column(header, "state", prefer="property", default=3)
 
+        # Mailing block. Its address is the "mail…" column that is an address
+        # (not the Email column); its City/State are located by POSITION after
+        # that address column, because the real file misspells them ("Maul
+        # City") and repeats "State"/"Zip Code" so a name match is unreliable.
+        mail_addr_idx = _find_column(header, "mail", prefer="addres", avoid="email")
+        mail_city_idx = _find_column(header, "city", after=mail_addr_idx) if mail_addr_idx is not None else None
+        mail_state_idx = _find_column(header, "state", after=mail_addr_idx) if mail_addr_idx is not None else None
+
         logger.info(f"[INPUT] Column map: Name={name_idx}, Addr={addr_idx}, "
-                    f"City={city_idx}, State={state_idx}")
+                    f"City={city_idx}, State={state_idx} | "
+                    f"MailAddr={mail_addr_idx}, MailCity={mail_city_idx}, MailState={mail_state_idx}")
 
         def cell(line, idx):
             return line[idx].strip() if idx is not None and len(line) > idx else ""
@@ -80,6 +94,9 @@ def read_input_csv(path: str) -> list:
                 "Property Address": cell(line, addr_idx),
                 "Property City": cell(line, city_idx),
                 "Property State": cell(line, state_idx),
+                "Mailing Address": cell(line, mail_addr_idx),
+                "Mailing City": cell(line, mail_city_idx),
+                "Mailing State": cell(line, mail_state_idx),
             })
     logger.info(f"[INPUT] Loaded {len(rows)} rows from {path}")
     return rows
@@ -122,7 +139,8 @@ def load_completed_rows(output_path: str) -> dict:
 # placeholder, but a placeholder IS replaced when the row later succeeds
 # (e.g. on --retry-failed). Unknown/blank status is treated as data (2) so a
 # legacy row is never clobbered by a FAILED placeholder.
-_STATUS_PRIORITY = {"SUCCESS": 3, "LOW_CONFIDENCE": 2, "NOT_FOUND": 1, "FAILED": 0}
+_STATUS_PRIORITY = {"SUCCESS": 3, "LOW_CONFIDENCE": 2, "NOT_FOUND": 1,
+                    "INPUT_ERROR": 0, "FAILED": 0}
 
 
 def _priority(record: dict) -> int:
@@ -251,7 +269,7 @@ def dedupe_results_file(output_path: str) -> int:
 # Per-column display widths (by header name). Columns not listed fall back to
 # an auto width based on their longest value.
 _COL_WIDTHS = {
-    "Input Row #": 10, "Target Name": 22,
+    "Input Row #": 10, "Target Name": 22, "Source": 10,
     "Property Address": 26, "Property City": 16, "Property State": 9, "Property Zip": 11,
     "Mailing Address": 26, "Mailing City": 16, "Mailing State": 9, "Mailing Zip": 11,
     "Phone Numbers": 42, "Emails": 38, "Agent Name": 22, "Agent Address": 42,
@@ -265,6 +283,7 @@ _STATUS_STYLE = {
     "SUCCESS": ("C6EFCE", "006100"),
     "LOW_CONFIDENCE": ("FFEB9C", "9C6500"),
     "NOT_FOUND": ("D9D9D9", "595959"),
+    "INPUT_ERROR": ("FFD9B3", "9C4A00"),
     "FAILED": ("FFC7CE", "9C0006"),
 }
 
@@ -356,7 +375,7 @@ def export_xlsx(csv_path: str, xlsx_path: str) -> bool:
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = center
-    order = ["SUCCESS", "LOW_CONFIDENCE", "NOT_FOUND", "FAILED"]
+    order = ["SUCCESS", "LOW_CONFIDENCE", "NOT_FOUND", "INPUT_ERROR", "FAILED"]
     for status in order + [s for s in counts if s not in order]:
         if status in counts:
             summary.append([status, counts[status]])

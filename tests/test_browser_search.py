@@ -4,7 +4,7 @@ import pytest
 
 from tests.conftest import FakePage
 from web_crawler.browser_search import (
-    is_blocked, is_cloudflare_challenge, is_no_results_page,
+    address_fields_landed, is_blocked, is_cloudflare_challenge, is_no_results_page,
 )
 
 
@@ -80,3 +80,37 @@ async def test_blocked_by_content():
 @pytest.mark.asyncio
 async def test_not_blocked():
     assert await is_blocked(FakePage(title="TruePeopleSearch", content="<h1>ok</h1>")) is False
+
+
+# ── address_fields_landed ───────────────────────────────────
+def test_address_fields_landed_ok():
+    # Address in the street box, city + state in the city box → good fill.
+    assert address_fields_landed(
+        "123 Main St", "Austin", "TX",
+        street_val="123 Main St", city_val="Austin, TX") is True
+
+
+def test_address_fields_landed_case_and_whitespace_insensitive():
+    assert address_fields_landed(
+        " 123 Main St ", "Austin", "tx",
+        street_val="123 MAIN ST", city_val="  austin, TX  ") is True
+
+
+def test_address_fields_landed_city_spilled_into_name_form():
+    # The reported bug: city/state went to the (wrong) Name form, so the
+    # Address form's street box is empty → must be rejected.
+    assert address_fields_landed(
+        "123 Main St", "Austin", "TX",
+        street_val="", city_val="Austin, TX") is False
+
+
+def test_address_fields_landed_missing_state():
+    # Only the city landed; the state didn't → incomplete, reject.
+    assert address_fields_landed(
+        "123 Main St", "Austin", "TX",
+        street_val="123 Main St", city_val="Austin") is False
+
+
+def test_address_fields_landed_empty_inputs():
+    assert address_fields_landed(
+        "123 Main St", "Austin", "TX", street_val="", city_val="") is False

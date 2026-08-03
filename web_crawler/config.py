@@ -13,16 +13,25 @@ Environment variables use the ``WEB_CRAWLER_`` prefix, e.g.
 """
 
 import os
+import sys
 from dataclasses import dataclass, field, fields, replace
 from typing import Optional
 from urllib.parse import urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# Project root is the directory that contains the package.
-PROJECT_DIR = os.path.dirname(BASE_DIR)
+# Project root is the directory that contains the package. When packaged as a
+# PyInstaller .exe, __file__ lives in a temp extraction dir, so anchor the
+# input/output/profile files next to the .exe the client actually launched
+# (sys.executable) instead — that way results.csv, .chrome-profile, and the log
+# land beside the program, exactly like a source checkout puts them at the root.
+if getattr(sys, "frozen", False):
+    PROJECT_DIR = os.path.dirname(sys.executable)
+else:
+    PROJECT_DIR = os.path.dirname(BASE_DIR)
 
-# ── Target Website ──────────────────────────────────────────
+# ── Target Websites ─────────────────────────────────────────
 TARGET_URL = "https://www.truepeoplesearch.com/"
+CYBER_TARGET_URL = "https://www.cyberbackgroundchecks.com/"
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -115,6 +124,9 @@ class Settings:
     require_vpn: bool = False
     skip_vpn_check: bool = False
 
+    # ── Source site ──────────────────────────────────────────
+    source: str = "tps"  # "tps" or "cyber"
+
     @property
     def viewport(self) -> dict:
         return {"width": self.viewport_width, "height": self.viewport_height}
@@ -159,6 +171,7 @@ _CLI_MAP = {
     "retry_failed": "retry_failed",
     "require_vpn": "require_vpn",
     "skip_vpn_check": "skip_vpn_check",
+    "source": "source",
 }
 
 _FIELD_NAMES = {f.name for f in fields(Settings)}

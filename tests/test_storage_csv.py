@@ -32,6 +32,18 @@ def test_find_column_default_when_no_match():
     assert _find_column(["foo", "bar"], "zzz", default=3) == 3
 
 
+def test_find_column_after_keeps_only_later_columns():
+    # Duplicate 'City' headers; `after` selects the second (mailing) one.
+    header = ["City", "Property Address", "Maul City", "State"]
+    assert _find_column(header, "city", after=1) == 2
+
+
+def test_find_column_avoid_excludes_email_for_mailing_address():
+    header = ["Mailling Addresse", "Email"]
+    # 'mail' matches both, but the address is wanted, not the Email column.
+    assert _find_column(header, "mail", prefer="addres", avoid="email") == 0
+
+
 # ── read_input_csv ──────────────────────────────────────────
 def test_read_input_csv_positional_with_blank_dup_headers(tmp_path):
     p = tmp_path / "input.csv"
@@ -50,6 +62,42 @@ def test_read_input_csv_positional_with_blank_dup_headers(tmp_path):
     assert rows[0]["Property Address"] == "2612 Taylor St"
     assert rows[1]["Input Row #"] == 4  # blank line consumed row 3's number
     assert rows[1]["Property City"] == "Commerce"
+
+
+def test_read_input_csv_parses_mailing_block(tmp_path):
+    """The real file's mailing block has misspelled/duplicated headers
+    ('Mailling Addresse', 'Maul City', repeated 'State'/'Zip Code'); the mailing
+    address matches by name and its city/state are located by position after it."""
+    p = tmp_path / "input.csv"
+    p.write_text(
+        "Name,Addresse,City,State,Zip Code,Mailling Addresse,Maul City,State,Zip Code,PH NO,Email\n"
+        "A Durant,300 Fall Creek HWY,Granbury,Tx,76049,"
+        "1250 Santa Fe Drive,Weatherford,Texas,76086,,\n",
+        encoding="utf-8",
+    )
+    rows = read_input_csv(str(p))
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["Property Address"] == "300 Fall Creek HWY"
+    assert r["Property City"] == "Granbury"
+    assert r["Mailing Address"] == "1250 Santa Fe Drive"
+    assert r["Mailing City"] == "Weatherford"
+    assert r["Mailing State"] == "Texas"
+
+
+def test_read_input_csv_no_mailing_columns(tmp_path):
+    """A file without a mailing block leaves the mailing fields blank (the run
+    then falls back to the property address)."""
+    p = tmp_path / "input.csv"
+    p.write_text(
+        "Name,Property Address,Property City,Property State\n"
+        "John Adams,2612 Taylor St,Commerce,TX\n",
+        encoding="utf-8",
+    )
+    rows = read_input_csv(str(p))
+    assert rows[0]["Mailing Address"] == ""
+    assert rows[0]["Mailing City"] == ""
+    assert rows[0]["Mailing State"] == ""
 
 
 def test_read_input_csv_empty_file(tmp_path):

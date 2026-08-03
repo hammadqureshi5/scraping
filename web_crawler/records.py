@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 # name actually found on the matched profile — keeping both side by side lets
 # you verify each location resolved to the right person.
 OUTPUT_FIELDNAMES = [
-    "Input Row #", "Target Name",
+    "Input Row #", "Target Name", "Source",
     "Property Address", "Property City", "Property State", "Property Zip",
     "Mailing Address", "Mailing City", "Mailing State", "Mailing Zip",
     "Phone Numbers", "Emails", "Agent Name", "Agent Address",
@@ -27,6 +27,11 @@ STATUS_SUCCESS = "SUCCESS"
 STATUS_LOW_CONFIDENCE = "LOW_CONFIDENCE"
 STATUS_NOT_FOUND = "NOT_FOUND"
 STATUS_FAILED = "FAILED"
+# The search data never made it into the site's form (or the site rejected it),
+# so nothing was really searched. Kept distinct from NOT_FOUND — which asserts
+# the site had no record — and from FAILED, which is a transport/page failure:
+# an INPUT_ERROR row means "fix the input or the selectors, then re-run".
+STATUS_INPUT_ERROR = "INPUT_ERROR"
 
 
 def _is_site_email(email: str) -> bool:
@@ -66,13 +71,14 @@ def score_name_match(target_name: str, candidate_name: str) -> float:
     return seq_score * 0.5 + part_score * 0.5
 
 
-def make_status_record(row: dict, status: str) -> dict:
+def make_status_record(row: dict, status: str, source: str = "tps") -> dict:
     """Build an output record carrying only the input fields plus a status,
     for rows that produced no extractable person (NOT_FOUND / FAILED). Saving
     these to results.csv gives resume a complete picture of what was attempted."""
     return {
         "Input Row #": row.get("Input Row #", ""),
         "Target Name": row.get("Target Name", ""),
+        "Source": source,
         "Property Address": row.get("Property Address", ""),
         "Property City": row.get("Property City", ""),
         "Property State": row.get("Property State", ""),

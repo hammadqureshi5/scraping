@@ -24,12 +24,12 @@ from dataclasses import replace
 from playwright.async_api import async_playwright
 
 from web_crawler import chrome, vpn
-from web_crawler.browser_search import is_blocked, log_public_ip, search_property
+from web_crawler.browser_search import is_blocked, log_public_ip as tps_log_public_ip
 from web_crawler.config import load_settings
 from web_crawler.proxy_auth import start_proxy_relay
 from web_crawler.records import (
-    STATUS_FAILED, STATUS_LOW_CONFIDENCE, STATUS_NOT_FOUND, STATUS_SUCCESS,
-    display_record, make_status_record,
+    STATUS_FAILED, STATUS_INPUT_ERROR, STATUS_LOW_CONFIDENCE, STATUS_NOT_FOUND,
+    STATUS_SUCCESS, display_record, make_status_record,
 )
 from web_crawler.storage import (
     dedupe_results_file, export_xlsx, load_completed_rows, read_input_csv,
@@ -37,6 +37,16 @@ from web_crawler.storage import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _get_search_module(source: str):
+    """Import and return the appropriate search module based on source."""
+    if source == "cyber":
+        from web_crawler import cyber_search
+        return cyber_search
+    else:
+        from web_crawler import browser_search as tps_search
+        return tps_search
 
 
 class RunControl:
@@ -134,6 +144,10 @@ def parse_args(argv=None):
     p.add_argument("--export-xlsx", action="store_true",
                    help="Regenerate results.xlsx from results.csv and exit")
 
+    # Source site
+    p.add_argument("--source", choices=["tps", "cyber"], default="tps",
+                  help="Data source: tps (truepeoplesearch.com) or cyber (cyberbackgroundchecks.com)")
+
     return p.parse_args(argv)
 
 
@@ -228,7 +242,7 @@ async def _run(settings, control=None):
                     f"{proxy_relay.address}")
 
     chrome.launch_chrome_with_profile(launch_settings)
-    results, failed, not_found = [], [], []
+    results, failed, not_found, input_errors = [], [], [], []
 
     async with async_playwright() as pw:
         logger.info(f"[INIT] Connecting to Chrome via CDP on port {settings.cdp_port}...")
@@ -251,7 +265,8 @@ async def _run(settings, control=None):
                 except Exception:
                     pass
 
-        await log_public_ip(page, settings.proxy_server)
+        search_mod = _get_search_module(settings.source)
+        await search_mod.log_public_ip(page, settings.proxy_server)
 
         stopped_early = False
         for idx, row in enumerate(rows, 1):
@@ -265,9 +280,12 @@ async def _run(settings, control=None):
 
             csv_row_num = row["Input Row #"]
             target_name = row["Target Name"]
-            address = row["Property Address"]
-            city = row["Property City"]
-            state = row["Property State"]
+
+            # Search by the MAILING address (both TPS and cyber), falling back to
+            # the property address only for rows that have no mailing data.
+            address = row.get("Mailing Address", "") or row["Property Address"]
+            city = row.get("Mailing City", "") or row["Property City"]
+            state = row.get("Mailing State", "") or row["Property State"]
 
             logger.info(f"\n{'-' * 50}")
             logger.info(f"[ROW {idx}/{len(rows)}] (Input CSV Row #{csv_row_num}) "
@@ -276,14 +294,24 @@ async def _run(settings, control=None):
 
             success = False
             no_results = False
+            input_error = False
             try:
                 for attempt in range(1, settings.max_retries + 1):
                     logger.info(f"[ROW {idx}] Attempt {attempt}/{settings.max_retries}")
-                    data = await search_property(page, target_name, address, city, state, settings)
+                    data = await search_mod.search_property(page, target_name, address, city, state, settings)
 
                     if data == "CHALLENGE_FAILED":
                         logger.warning(f"[ROW {idx}] Challenge failed, retrying after backoff...")
                         await asyncio.sleep(10)
+                    elif data == "INPUT_ERROR":
+                        # The search data never reached the site's form. Retry
+                        # (a fresh page load often fixes a half-rendered form),
+                        # but remember it so the row is recorded as an input
+                        # error rather than a plain failure if it never takes.
+                        input_error = True
+                        logger.error(f"[ROW {idx}] Search data was not accepted by the "
+                                     f"site's form — see the [SEARCH] error above.")
+                        await asyncio.sleep(3)
                     elif data == "NO_RESULTS":
                         logger.info(f"[ROW {idx}] No results on the site — recording NOT_FOUND")
                         no_results = True
@@ -291,9 +319,10 @@ async def _run(settings, control=None):
                     elif data and isinstance(data, dict):
                         data["Input Row #"] = csv_row_num
                         data["Target Name"] = target_name
-                        data["Property Address"] = address
-                        data["Property City"] = city
-                        data["Property State"] = state
+                        data["Source"] = settings.source
+                        data["Property Address"] = row["Property Address"]
+                        data["Property City"] = row["Property City"]
+                        data["Property State"] = row["Property State"]
                         data.setdefault("Property Zip", "")
                         display_record(data)
                         save_single_result(data, settings.output_csv)
@@ -303,9 +332,11 @@ async def _run(settings, control=None):
                         success = True
                         break
                     elif await is_blocked(page):
+                        input_error = False
                         logger.warning(f"[ROW {idx}] Blocked (403), retrying after backoff...")
                         await asyncio.sleep(10)
                     else:
+                        input_error = False
                         logger.warning(f"[ROW {idx}] Attempt {attempt} failed, retrying...")
                         await asyncio.sleep(2)
             except Exception as e:
@@ -325,11 +356,21 @@ async def _run(settings, control=None):
 
             if no_results:
                 not_found.append(row)
-                save_single_result(make_status_record(row, STATUS_NOT_FOUND), settings.output_csv)
+                save_single_result(make_status_record(row, STATUS_NOT_FOUND, settings.source), settings.output_csv)
+            elif not success and input_error:
+                # Distinct from FAILED: the site never got our search data, so
+                # this row is a form/input problem to fix — not evidence that
+                # the address has no owner on record.
+                logger.error(f"[ROW {idx}] INPUT ERROR after {settings.max_retries} attempts — "
+                             f"the search data could not be entered on the site "
+                             f"({address}, {city}, {state})")
+                input_errors.append(row)
+                save_single_result(make_status_record(row, STATUS_INPUT_ERROR, settings.source),
+                                   settings.output_csv)
             elif not success:
                 logger.error(f"[ROW {idx}] FAILED after {settings.max_retries} attempts — skipping")
                 failed.append(row)
-                save_single_result(make_status_record(row, STATUS_FAILED), settings.output_csv)
+                save_single_result(make_status_record(row, STATUS_FAILED, settings.source), settings.output_csv)
 
             if idx < len(rows):
                 delay = random.uniform(settings.request_delay_min, settings.request_delay_max)
@@ -347,7 +388,7 @@ async def _run(settings, control=None):
     _export(settings)
 
     low_confidence = [r for r in results if r.get("Status") == STATUS_LOW_CONFIDENCE]
-    processed = len(results) + len(failed) + len(not_found)
+    processed = len(results) + len(failed) + len(not_found) + len(input_errors)
     logger.info("\n" + "=" * 60)
     logger.info("SCRAPING STOPPED EARLY" if stopped_early else "SCRAPING COMPLETE")
     logger.info(f"  Total processed:  {processed} of {len(rows)} selected")
@@ -355,6 +396,10 @@ async def _run(settings, control=None):
     if low_confidence:
         logger.info(f"    (low confidence: {len(low_confidence)} — check 'Status' column)")
     logger.info(f"  Not found:        {len(not_found)}")
+    if input_errors:
+        logger.info(f"  Input errors:     {len(input_errors)}")
+        logger.info("    (the site never received the search data — check the input "
+                    "columns for those rows, then re-run)")
     logger.info(f"  Failed:           {len(failed)}")
     if failed:
         logger.info("    (re-run with --retry-failed to try these again)")

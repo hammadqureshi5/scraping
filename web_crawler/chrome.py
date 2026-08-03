@@ -98,6 +98,69 @@ def default_user_data_dir() -> str:
     return os.path.join(local, "Google", "Chrome", "User Data") if local else ""
 
 
+def pick_profile_dir(requested, existing_profiles, last_used=None):
+    """Pure: choose which profile directory to launch, given what exists.
+
+    A mismatch here is silent but total: Chrome happily creates a brand-new
+    empty profile for a name that doesn't exist, so the NopeCHA extension and
+    the site cookies in the *real* profile are simply absent — every CAPTCHA
+    then waits out its full timeout and every row fails, with nothing in the log
+    pointing at the profile name.
+
+    Preference order: the requested name if it really exists → Chrome's own
+    ``last_used`` profile → "Default" → the single existing profile (if there's
+    exactly one) → the requested name unchanged (a genuinely fresh profile).
+    """
+    existing = list(existing_profiles or [])
+    if requested and requested in existing:
+        return requested
+    if last_used and last_used in existing:
+        return last_used
+    if "Default" in existing:
+        return "Default"
+    if len(existing) == 1:
+        return existing[0]
+    return requested
+
+
+def _existing_profile_dirs(user_data_dir):
+    """Sub-directories of *user_data_dir* that are real Chrome profiles.
+
+    A profile is identified by its "Preferences" file — the support directories
+    Chrome litters the user-data dir with (ShaderCache, Safe Browsing, …) don't
+    have one."""
+    try:
+        entries = sorted(os.listdir(user_data_dir))
+    except OSError:
+        return []
+    return [name for name in entries
+            if os.path.isfile(os.path.join(user_data_dir, name, "Preferences"))]
+
+
+def _last_used_profile(user_data_dir):
+    """The profile Chrome itself last opened, read from ``Local State``."""
+    try:
+        with open(os.path.join(user_data_dir, "Local State"),
+                  encoding="utf-8", errors="replace") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return (state.get("profile") or {}).get("last_used") or None
+
+
+def resolve_profile_dir(user_data_dir, requested):
+    """Resolve the profile directory to launch, logging any substitution."""
+    existing = _existing_profile_dirs(user_data_dir)
+    chosen = pick_profile_dir(requested, existing, _last_used_profile(user_data_dir))
+    if chosen != requested:
+        logger.warning(
+            "[CHROME] Profile %r does not exist in %s — using %r instead "
+            "(profiles found: %s). Launching a non-existent profile would create "
+            "an empty one without the NopeCHA extension, so CAPTCHAs could never "
+            "be solved.", requested, user_data_dir, chosen, existing or "none")
+    return chosen
+
+
 def _pids_using_user_data_dir(processes, user_data_dir):
     """Pure: from a list of ``{"ProcessId", "CommandLine"}`` dicts, return the
     PIDs of the chrome.exe processes whose command line uses *user_data_dir*.
@@ -219,9 +282,14 @@ def launch_chrome_with_profile(settings):
             "Could not determine the Chrome user-data dir. Pass --user-data-dir."
         )
 
+    # Use the profile that actually exists in this user-data dir. Chrome silently
+    # creates an empty profile for an unknown name, which loses the NopeCHA
+    # extension (and every cookie) without any visible error.
+    profile_dir = resolve_profile_dir(user_data_dir, settings.profile_dir)
+
     # A brand-new dedicated profile has no extensions/logins yet — tell the user
     # to do the one-time setup so CAPTCHAs solve automatically afterwards.
-    profile_path = os.path.join(user_data_dir, settings.profile_dir)
+    profile_path = os.path.join(user_data_dir, profile_dir)
     if not os.path.isdir(profile_path):
         os.makedirs(user_data_dir, exist_ok=True)
         logger.warning(
@@ -235,13 +303,13 @@ def launch_chrome_with_profile(settings):
     # opens. Scoped to our user-data dir, so other Chrome windows stay open.
     kill_project_chrome(user_data_dir)
 
-    logger.info(f"[CHROME] Launching Chrome with profile: {settings.profile_dir}")
+    logger.info(f"[CHROME] Launching Chrome with profile: {profile_dir}")
     logger.info(f"[CHROME] User data dir: {user_data_dir}")
 
     chrome_args_list = [
         f'--remote-debugging-port={settings.cdp_port}',
         f'--user-data-dir={user_data_dir}',
-        f'--profile-directory={settings.profile_dir}',
+        f'--profile-directory={profile_dir}',
         '--no-first-run',
         '--no-default-browser-check',
         '--start-maximized',

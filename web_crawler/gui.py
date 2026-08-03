@@ -21,7 +21,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from web_crawler import chrome
+from web_crawler import chrome, vpn
 from web_crawler.cli import RunControl, _run
 from web_crawler.config import DEFAULTS, load_settings
 
@@ -95,12 +95,14 @@ class ScraperGUI:
         ttk.Entry(rng, textvariable=self.end_var, width=8).pack(side="left", padx=4)
         ttk.Label(rng, text="(leave blank = all rows)").pack(side="left", padx=8)
 
-        # Proxy (required for this deployment)
-        ttk.Label(frm, text="Proxy (host:port):").grid(row=2, column=0, sticky="w", pady=4)
+        # Proxy (required for this deployment). Accepts a bare host:port or a
+        # credentialed user:pass@host:port (with or without an http:// prefix) —
+        # exactly the same value the CLI --proxy flag takes.
+        ttk.Label(frm, text="Proxy:").grid(row=2, column=0, sticky="w", pady=4)
         self.proxy_var = tk.StringVar(
             value=p.get("proxy") or os.environ.get("WEB_CRAWLER_PROXY_SERVER", ""))
         ttk.Entry(frm, textvariable=self.proxy_var).grid(row=2, column=1, sticky="ew", padx=6)
-        ttk.Label(frm, text="(IP-whitelist auth)").grid(row=2, column=3, sticky="w")
+        ttk.Label(frm, text="(host:port or user:pass@host:port)").grid(row=2, column=3, sticky="w")
 
         # Chrome profile (must have the NopeCHA extension)
         ttk.Label(frm, text="Chrome profile:").grid(row=3, column=0, sticky="w", pady=4)
@@ -116,6 +118,11 @@ class ScraperGUI:
         self.retry_failed_var = tk.BooleanVar(value=p.get("retry_failed", False))
         ttk.Checkbutton(opts, text="Retry previously failed rows",
                         variable=self.retry_failed_var).pack(side="left", padx=16)
+        # Skip the VPN gate. On by default because this deployment gets its IP
+        # from the proxy, not a VPN — matching the client's --skip-vpn-check run.
+        self.skip_vpn_var = tk.BooleanVar(value=p.get("skip_vpn_check", True))
+        ttk.Checkbutton(opts, text="Skip VPN check",
+                        variable=self.skip_vpn_var).pack(side="left")
 
         # Actions
         actions = ttk.Frame(frm)
@@ -197,6 +204,7 @@ class ScraperGUI:
             "profile": self.profile_var.get().strip(),
             "resume": bool(self.resume_var.get()),
             "retry_failed": bool(self.retry_failed_var.get()),
+            "skip_vpn_check": bool(self.skip_vpn_var.get()),
         }
         try:
             with open(_PREFS_FILE, "w", encoding="utf-8") as f:
@@ -252,7 +260,7 @@ class ScraperGUI:
             "proxy": proxy or None,
             "profile": self.profile_var.get().strip() or None,
             "retry_failed": self.retry_failed_var.get(),
-            "skip_vpn_check": True,        # proxy provides the IP; no VPN gate in the GUI
+            "skip_vpn_check": self.skip_vpn_var.get(),
             "resume": self.resume_var.get(),
             "no_resume": not self.resume_var.get(),
         }
@@ -276,11 +284,34 @@ class ScraperGUI:
 
     def _run_worker(self, settings, control):
         try:
+            self._vpn_precheck(settings)
             asyncio.run(_run(settings, control))
         except Exception as e:
             logger.error(f"[GUI] Run failed: {e}")
         finally:
             self.log_queue.put(_DONE)
+
+    def _vpn_precheck(self, settings):
+        """When 'Skip VPN check' is off, verify the VPN non-interactively (a
+        windowed app can't prompt on a console). We compare the live public IP
+        to the recorded baseline and log the result; like the CLI without
+        --require-vpn, a failed check warns but does not abort the run."""
+        if settings.skip_vpn_check:
+            logger.info("[VPN] Skip VPN check is on; not verifying VPN.")
+            return
+        baseline = vpn.read_baseline(settings.vpn_baseline_file)
+        status = vpn.evaluate_vpn(vpn.get_public_ip(), baseline)
+        if status == vpn.VPN_ON:
+            logger.info("[VPN] VPN active (outbound IP differs from baseline).")
+        elif status == vpn.VPN_OFF:
+            logger.warning("[VPN] VPN appears OFF (IP matches your baseline) — "
+                           "proceeding anyway.")
+        elif status == vpn.VPN_NO_BASELINE:
+            logger.warning("[VPN] No VPN baseline recorded — cannot verify. "
+                           "Run the CLI once with --set-baseline to enable this check.")
+        else:  # VPN_NO_INTERNET
+            logger.warning("[VPN] Could not reach the internet to verify the VPN — "
+                           "proceeding anyway.")
 
     def _on_pause(self):
         if not self.control:

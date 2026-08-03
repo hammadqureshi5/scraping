@@ -1,6 +1,10 @@
-0.understanding the codebase
-1.make sure that there is no bug and error in the project and even if there is any then fix it 
-2.make sure that the project is running smoothly
-3.make sure that the project is update according to the current input.csv file 
-4.also save cammand in read_me.md file to run the project 
-@ 
+i have add another searching website cyber seurity search online first let it work and fix the issues
+
+
+some few adjustments related to input that i have discovered:
+1. in cyber bacnground it should paste imputs in address option
+2. paste Mailling Address in next block in next block paste Mail City	State and search 
+3. in true people search it also not putting data right way
+
+above is the previous request for some adjustment , now i have discovered that input data for searching is not filled ,
+please check the html structure and make sure that input data is filled correctly for searching in all the sites , if the data is being inserted but not properly then it should show an error 

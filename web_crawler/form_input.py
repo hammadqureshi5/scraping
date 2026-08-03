@@ -1,0 +1,174 @@
+# ============================================================
+# form_input.py — Pure helpers for filling & verifying search input
+# ============================================================
+"""Everything about *what* we type into a site's search form and *how we prove
+it landed*, with no browser or network involved — so all of it is unit-tested.
+
+Both target sites keep several copies of their search form in one page (a
+desktop set, a mobile set, and sibling tabs for Name/Phone/Email/Neighbors).
+Several of those copies contain inputs with the *same* name/placeholder as the
+Address form's, so a page-wide ``.first`` selector happily types the address
+into a hidden — or worse, a *different tab's* — box. The search then runs with
+empty or wrong criteria and the site answers "no results", which looks like a
+data problem but is really a fill problem.
+
+The defence is three-layered, and the pure parts live here:
+
+1. ``city_state_query`` builds the one string both sites expect ("City, State").
+   Cyber's own JS splits that field on the comma, so a missing comma makes the
+   search invalid — never send a bare city.
+2. ``check_fields_landed`` compares what we *meant* to type against what the
+   inputs actually hold afterwards, and returns human-readable mismatches for
+   the log (empty list == all good).
+3. ``tps_address_url`` / ``cyber_address_path`` reproduce the URL each site's
+   own submit handler builds, so we can (a) verify the page we landed on really
+   searched our address and (b) navigate there directly if the form is
+   unusable.
+"""
+
+from urllib.parse import parse_qs, quote_plus, urlsplit
+
+TPS_RESULT_PATH = "/resultaddress"
+CYBER_ADDRESS_PREFIX = "/address/"
+
+
+def city_state_query(city: str, state: str) -> str:
+    """The "City, State" string the location box wants, e.g. ``"Denton, Texas"``.
+
+    The comma is load-bearing: cyberbackgroundchecks' own ``search()`` JS does
+    ``city = value.substring(0, value.indexOf(","))`` and rejects the search as
+    invalid when there is no comma. TPS is more forgiving but shows the same
+    field. When only one of the two is present, we send just that one (with no
+    dangling comma) and let the caller's verification decide if that's enough.
+    """
+    city = (city or "").strip().strip(",").strip()
+    state = (state or "").strip().strip(",").strip()
+    if city and state:
+        return f"{city}, {state}"
+    return city or state
+
+
+def normalize_value(value: str) -> str:
+    """Casefolded, whitespace-collapsed form used for all value comparisons, so
+    "  624  W University Dr " and "624 W University Dr" compare equal."""
+    return " ".join((value or "").split()).lower()
+
+
+def check_fields_landed(expected: dict, actual: dict) -> list:
+    """Compare intended input values against what the fields actually hold.
+
+    *expected* and *actual* are ``{field_label: value}`` dicts with the same
+    keys. Returns a list of human-readable mismatch descriptions — empty when
+    every non-blank expected value is present in its field. Matching is
+    substring-based (after :func:`normalize_value`) because the sites' typeahead
+    widgets legitimately expand what you type ("Denton, TX" -> "Denton, TX,
+    USA"); it must still be the value *we* asked for, in *that* field.
+
+    This is the check that catches the classic failure: the city landing in the
+    Name tab's location box while the Address form stays empty.
+    """
+    problems = []
+    for label, want in expected.items():
+        want_norm = normalize_value(want)
+        got = actual.get(label, "")
+        got_norm = normalize_value(got)
+        if not want_norm:
+            problems.append(f"{label}: nothing to type (input CSV value is blank)")
+        elif not got_norm:
+            problems.append(f"{label}: field is empty, expected {want!r}")
+        elif want_norm not in got_norm:
+            problems.append(f"{label}: field holds {got!r}, expected it to contain {want!r}")
+    return problems
+
+
+def address_fields_landed(address, city, state, street_val, city_val) -> bool:
+    """True when the street box holds the street AND the location box holds both
+    city and state. Thin boolean wrapper over :func:`check_fields_landed`, kept
+    because the search flows and their tests read better with it.
+
+    A blank city or state is a fail, not a pass: an address search needs both,
+    and letting a half-filled location through is what produces a bogus
+    "no results"."""
+    if not (city or "").strip() or not (state or "").strip():
+        return False
+    return not check_fields_landed(
+        {"Street Address": address, "City/State": city_state_query(city, state)},
+        {"Street Address": street_val, "City/State": city_val},
+    )
+
+
+# ── truepeoplesearch.com ────────────────────────────────────
+def tps_address_url(street: str, city: str, state: str,
+                    base: str = "https://www.truepeoplesearch.com") -> str:
+    """The address-results URL truepeoplesearch's own ``submitForm()`` builds:
+    ``/resultaddress?streetaddress=<street>&citystatezip=<city, state>``.
+
+    Used as the fallback when the Address tab can't be revealed, and to confirm
+    that the results page we landed on searched *our* address."""
+    return (f"{base}{TPS_RESULT_PATH}?streetaddress={quote_plus(street.strip())}"
+            f"&citystatezip={quote_plus(city_state_query(city, state))}")
+
+
+def tps_url_carries_query(url: str, street: str, city: str, state: str) -> bool:
+    """True when *url* is a TPS address-results URL whose query really carries
+    the street and city/state we asked for (extra params like ``&rid=`` are
+    fine). This is the end-to-end proof that the form submitted our data — not
+    an empty or stale form."""
+    parts = urlsplit(url or "")
+    if TPS_RESULT_PATH not in parts.path.lower():
+        return False
+    params = parse_qs(parts.query)
+    got_street = normalize_value((params.get("streetaddress") or [""])[0])
+    got_loc = normalize_value((params.get("citystatezip") or [""])[0])
+    want_street = normalize_value(street)
+    return bool(want_street) and want_street in got_street and (
+        not normalize_value(city) or normalize_value(city) in got_loc)
+
+
+# ── cyberbackgroundchecks.com ───────────────────────────────
+def cyber_address_path(street: str, city: str, state: str) -> str:
+    """Reproduce the path cyberbackgroundchecks' ``search('SearchByAddress')``
+    builds: ``/address/<street>/<city>/<state>``, lowercased.
+
+    Mirrors that JS transform exactly, including its quirks: the FIRST ``--``
+    becomes ``-``, remaining hyphens become ``~``, spaces become ``-``, and
+    commas/periods are stripped. Reproducing it (rather than inventing our own
+    slug) is what lets us both verify the page we landed on and navigate there
+    directly when the button is unclickable.
+    """
+    slug = (street or "").strip()
+    slug = slug.replace("--", "-", 1)   # JS /--/ without /g: first match only
+    slug = slug.replace("-", "~")
+    slug = slug.replace(" ", "-")
+    slug = slug.replace("'", "", 1)
+    slug = slug.replace(",", "").replace(".", "")
+    slug = slug.strip()
+
+    city = (city or "").strip()
+    state = (state or "").strip()
+    if city:
+        slug = f"{slug}/{city}"
+    if state:
+        slug = f"{slug}/{state}"
+
+    slug = slug.replace(" ", "-").replace("--", "-", 1).replace("'", "", 1)
+    slug = slug.replace(",", "", 1).replace(",", "-", 1).strip()
+    return CYBER_ADDRESS_PREFIX + slug.lstrip("-").lower()
+
+
+def cyber_address_url(street: str, city: str, state: str,
+                      base: str = "https://www.cyberbackgroundchecks.com") -> str:
+    """Absolute form of :func:`cyber_address_path`."""
+    return base + cyber_address_path(street, city, state)
+
+
+def cyber_url_carries_query(url: str, street: str, city: str, state: str) -> bool:
+    """True when *url* is the cyber address-results page for our address.
+
+    Compared only up to a ``#``: the site's own handler drops the street into
+    the URL verbatim, so a unit number like "#260" turns everything after it
+    into a fragment. That is the site's behaviour, and the prefix is what
+    actually reached the server."""
+    path = urlsplit(url or "").path.lower()
+    want = cyber_address_path(street, city, state).split("#")[0].rstrip("-/")
+    return bool(want) and path.startswith(want)
