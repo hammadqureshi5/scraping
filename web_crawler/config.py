@@ -145,7 +145,13 @@ class Settings:
     page_load_timeout: int = 30000      # ms
     element_timeout: int = 15000        # ms
     max_retries: int = 3
-    captcha_solve_timeout: int = 300    # seconds
+    captcha_solve_timeout: int = 300    # seconds — budget for a manual solve
+    # Shorter budget used when a proxy rotation list is available: a Turnstile
+    # that NopeCHA can solve goes in seconds, so a challenge still standing after
+    # this long is not going to fall on this IP — switching IP is the productive
+    # move. Without a rotation list the full captcha_solve_timeout is honoured so
+    # a human can still solve it in the window.
+    challenge_stall_timeout: int = 90   # seconds
 
     # ── Browser ─────────────────────────────────────────────
     headless: bool = False              # keep False — manual CAPTCHA needs a window
@@ -193,6 +199,7 @@ _ENV_MAP = {
     "min_match_score": ("WEB_CRAWLER_MIN_MATCH_SCORE", float),
     "max_retries": ("WEB_CRAWLER_MAX_RETRIES", int),
     "captcha_solve_timeout": ("WEB_CRAWLER_CAPTCHA_TIMEOUT", int),
+    "challenge_stall_timeout": ("WEB_CRAWLER_CHALLENGE_STALL", int),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be

@@ -11,10 +11,10 @@ import asyncio
 import logging
 
 from web_crawler.challenge import (
-    BLOCKED, OK, UNKNOWN, block_guidance, classify_page, has_solvable_widget,
-    is_soft_block,
+    BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
+    has_solvable_widget, is_soft_block,
 )
-from web_crawler.cyber_extractor import extract_profile_data
+from web_crawler.cyber_extractor import extract_profile_data, strip_age
 from web_crawler.form_fill import (
     click_button, fill_input, first_visible, read_values, site_error_message,
 )
@@ -61,7 +61,8 @@ PERSON_CARD_SELECTOR = '.card.card-hover:has(a.btn-primary[href*="/detail/"])'
 # The card heading is "<span class=name-given>Aaron Gutierrez</span> Age: 28", so
 # .name-given is taken directly — reading the whole h2 drags "Age: 28" into the
 # name and drops the match score.
-CARD_NAME_SELECTOR = '.name-given, .card-header h2, h2.mb-0, h2'
+CARD_GIVEN_NAME_SELECTOR = '.name-given'
+CARD_NAME_SELECTOR = '.card-header h2, h2.mb-0, h2'
 CARD_DETAIL_LINK_SELECTOR = 'a.btn-primary[href*="/detail/"]'
 TOTAL_RESULTS_SELECTOR = 'h1.total-records-label'
 
@@ -440,7 +441,11 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.info("[SEARCH] Cloudflare challenge detected, waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
-            if await is_blocked_or_soft_blocked(page):
+            # A challenge still standing after the whole budget is not going to be
+            # solved on this IP (NopeCHA solves a real Turnstile in seconds), so
+            # report it as blocked and let the caller switch IP rather than spend
+            # the row's remaining attempts on the same wall.
+            if await is_blocked_or_soft_blocked(page) or await page_state(page) == CHALLENGE:
                 logger.error(
                     f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
                 return "IP_BLOCKED"
@@ -547,6 +552,7 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     #     <a> would open a relative's profile, so only the .btn-primary VIEW
     #     DETAILS link counts as that card's own profile.
     match_score = None
+    card_best_name = ""
     try:
         cards = page.locator(PERSON_CARD_SELECTOR)
         count = await cards.count()
@@ -567,14 +573,21 @@ async def search_property(page, target_name, address, city, state, settings) -> 
             best_score, best_link, best_name = -1, None, ""
             for i in range(count):
                 card = cards.nth(i)
-                name_locator = card.locator(CARD_NAME_SELECTOR)
-                if await name_locator.count() > 0:
-                    card_name = await name_locator.first.inner_text()
-                else:
-                    card_name = await card.inner_text()
-                # Card headings carry "Age: 28" on following lines — keep the
-                # first line, which is the name.
-                card_name = card_name.split("\n")[0].strip()
+                # .name-given is queried on its own, NOT as part of a comma union:
+                # a union locator resolves in DOM order and the h2 precedes its
+                # own .name-given child, so `.first` picked the h2 and dragged
+                # "Age: 45" into the name — which drags the match score down.
+                card_name = ""
+                given = card.locator(CARD_GIVEN_NAME_SELECTOR)
+                if await given.count() > 0:
+                    card_name = await given.first.inner_text()
+                if not card_name.strip():
+                    fallback = card.locator(CARD_NAME_SELECTOR)
+                    if await fallback.count() > 0:
+                        card_name = await fallback.first.inner_text()
+                    else:
+                        card_name = await card.inner_text()
+                card_name = strip_age(card_name.split("\n")[0])
 
                 final_score = score_name_match(target_name, card_name)
                 if final_score > best_score:
@@ -585,6 +598,7 @@ async def search_property(page, target_name, address, city, state, settings) -> 
             logger.info(f"[SEARCH] Best match: '{best_name}' with score {best_score:.2f} "
                         f"(Target: '{target_name}')")
             match_score = best_score
+            card_best_name = best_name
             if match_score < settings.min_match_score:
                 logger.warning(f"[SEARCH] Score {match_score:.2f} is below min_match_score "
                                f"({settings.min_match_score}) — result flagged LOW_CONFIDENCE")
@@ -604,9 +618,24 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     except Exception as e:
         logger.warning(f"[SEARCH] Error finding/clicking results: {e}")
 
-    # Step 9: Extract profile data
+    # Step 9: Extract the profile, then score the person we ACTUALLY landed on.
+    #
+    # Re-scoring here rather than trusting the card's score is what keeps a row
+    # honest: the two can disagree — a results page whose best card read
+    # "Adela Sorto" opened a profile for "Adela Aleman" — and it is the extracted
+    # name whose phones and addresses get written to the row, so that is the name
+    # the score must describe.
     data = await extract_profile_data(page)
     if isinstance(data, dict):
+        extracted_name = (data.get("Agent Name") or "").strip()
+        if extracted_name:
+            profile_score = score_name_match(target_name, extracted_name)
+            if match_score is not None and abs(profile_score - match_score) >= 0.15:
+                logger.warning(
+                    f"[SEARCH] The opened profile is {extracted_name!r} but the chosen card "
+                    f"read {card_best_name!r} — scoring the profile actually extracted "
+                    f"({profile_score:.2f} instead of {match_score:.2f}).")
+            match_score = profile_score
         if match_score is not None:
             data["Match Score"] = f"{match_score:.2f}"
             data["Status"] = (STATUS_SUCCESS if match_score >= settings.min_match_score

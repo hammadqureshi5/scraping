@@ -13,8 +13,8 @@ import asyncio
 import logging
 
 from web_crawler.challenge import (
-    BLOCKED, OK, UNKNOWN, block_guidance, classify_page, has_solvable_widget,
-    is_soft_block,
+    BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
+    has_solvable_widget, is_soft_block,
 )
 from web_crawler.extractor import extract_profile_data
 from web_crawler.form_fill import (
@@ -331,7 +331,11 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.info("[SEARCH] Cloudflare challenge detected, waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
-            if await is_blocked_or_soft_blocked(page):
+            # A challenge still standing after the whole budget is not going to be
+            # solved on this IP (NopeCHA solves a real Turnstile in seconds), so
+            # report it as blocked and let the caller switch IP rather than spend
+            # the row's remaining attempts on the same wall.
+            if await is_blocked_or_soft_blocked(page) or await page_state(page) == CHALLENGE:
                 logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server)}")
                 return "IP_BLOCKED"
             logger.error("[SEARCH] Could not solve Cloudflare challenge (timed out)")

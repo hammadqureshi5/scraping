@@ -379,6 +379,14 @@ async def _run(settings, control=None):
     if proxy_candidates:
         logger.info(f"[PROXY] {len(proxy_candidates)} proxy/proxies available for rotation "
                     f"from {settings.proxy_file}")
+        # With somewhere to rotate to, don't spend the full manual-solve budget on
+        # a challenge nothing is solving — switch IP instead.
+        if settings.captcha_solve_timeout > settings.challenge_stall_timeout:
+            logger.info(f"[CAPTCHA] Challenge budget reduced to "
+                        f"{settings.challenge_stall_timeout}s per attempt because other "
+                        f"proxies are available (set WEB_CRAWLER_CHALLENGE_STALL to change)")
+            settings = replace(settings,
+                               captcha_solve_timeout=settings.challenge_stall_timeout)
 
     async with async_playwright() as pw:
         browser, context, page, proxy_relay = await _start_browser(pw, settings)
