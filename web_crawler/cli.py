@@ -448,8 +448,12 @@ async def _run(settings, control=None):
                         server, user, password = parse_proxy(candidate)
                         settings = replace(settings, proxy_server=server,
                                            proxy_username=user, proxy_password=password)
-                        await _stop_relay(proxy_relay)
+                        # Relaunch Chrome first, THEN drop the old relay: the
+                        # relaunch kills the browser holding the old relay's
+                        # tunnels open, so its shutdown can finish promptly.
+                        old_relay = proxy_relay
                         browser, context, page, proxy_relay = await _start_browser(pw, settings)
+                        await _stop_relay(old_relay)
                         new_ip = await search_mod.log_public_ip(page, settings.proxy_server)
                         # The stored clearance belongs to the blocked IP.
                         dropped = await clear_cf_cookies(context, page,

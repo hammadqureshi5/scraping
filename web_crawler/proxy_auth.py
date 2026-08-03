@@ -35,18 +35,38 @@ class ProxyRelay:
     """A running local proxy relay. Hold a reference for the run's lifetime and
     :meth:`aclose` it when done."""
 
-    def __init__(self, server, port: int):
+    def __init__(self, server, port: int, connections=None):
         self._server = server
         self.port = port
+        # Live handler tasks. Tracked so shutdown can cancel them: Chrome's
+        # CONNECT tunnels stay open for as long as the browser is alive.
+        self._connections = connections if connections is not None else set()
 
     @property
     def address(self) -> str:
         return f"127.0.0.1:{self.port}"
 
-    async def aclose(self):
+    async def aclose(self, timeout: float = 5.0):
+        """Stop accepting, drop live tunnels, and never block the caller.
+
+        ``Server.wait_closed()`` waits for every handler task to finish, and a
+        relayed CONNECT tunnel only ends when Chrome closes it — so awaiting it
+        while Chrome is still running (which is the normal case here: the browser
+        is deliberately left open, and on a proxy switch it hasn't been
+        relaunched yet) hangs forever. Cancelling the tunnels first and bounding
+        the wait keeps shutdown finite.
+        """
         self._server.close()
+        for task in list(self._connections):
+            if not task.done():
+                task.cancel()
+        self._connections.clear()
         try:
-            await self._server.wait_closed()
+            await asyncio.wait_for(self._server.wait_closed(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug("[PROXY] Relay still had open sockets after %.1fs; "
+                         "abandoning them (harmless — the port is released "
+                         "when they drop).", timeout)
         except Exception:  # pragma: no cover - shutdown races
             pass
 
@@ -60,8 +80,13 @@ async def start_proxy_relay(upstream: str, username: str, password: str) -> Prox
     token = base64.b64encode(f"{username}:{password}".encode()).decode()
     auth_line = f"Proxy-Authorization: Basic {token}".encode()
 
+    connections = set()
+
     async def handle(client_reader, client_writer):
         up_writer = None
+        task = asyncio.current_task()
+        if task is not None:
+            connections.add(task)
         try:
             header = await _read_header_block(client_reader)
             if not header:
@@ -79,6 +104,8 @@ async def start_proxy_relay(upstream: str, username: str, password: str) -> Prox
         except Exception as e:  # a dropped connection is normal churn
             logger.debug(f"[PROXY] relay connection note: {e}")
         finally:
+            if task is not None:
+                connections.discard(task)
             for w in (client_writer, up_writer):
                 if w is not None:
                     try:
@@ -89,7 +116,7 @@ async def start_proxy_relay(upstream: str, username: str, password: str) -> Prox
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     logger.info(f"[PROXY] Local auth relay listening on 127.0.0.1:{port} -> {upstream}")
-    return ProxyRelay(server, port)
+    return ProxyRelay(server, port, connections)
 
 
 async def _read_header_block(reader) -> bytes:
