@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -255,14 +256,49 @@ async def main_async(args):
         logger.info(f"[PROXY] Authenticating to {settings.proxy_server} via local relay "
                     f"{proxy_relay.address}")
 
-    chrome.launch_chrome_with_profile(launch_settings)
+    # --attach reuses the Chrome that is already running on the debugging port.
+    # This matters when a challenge has just been solved by hand: relaunching
+    # would throw that session away, and re-navigating re-triggers the challenge.
+    if args.attach:
+        logger.info("[DUMP] Attaching to the Chrome already on port %s (no relaunch)",
+                    settings.cdp_port)
+    else:
+        chrome.launch_chrome_with_profile(launch_settings)
+
     async with async_playwright() as pw:
         browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{settings.cdp_port}")
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
-        page = await context.new_page()
 
-        logger.info(f"[DUMP] Opening {url}")
-        await page.goto(url, wait_until="domcontentloaded", timeout=settings.page_load_timeout)
+        page = None
+        if args.attach:
+            # Prefer a tab already showing the target site — it may hold a
+            # solved challenge, which a fresh navigation would forfeit.
+            host = urlsplit(url).netloc.replace("www.", "")
+            for candidate in context.pages:
+                if host in (candidate.url or ""):
+                    page = candidate
+                    logger.info(f"[DUMP] Reusing the open tab at {candidate.url[:80]}")
+                    break
+        if page is None:
+            page = await context.new_page()
+
+        already_there = urlsplit(url).netloc.replace("www.", "") in (page.url or "")
+        if already_there:
+            logger.info(f"[DUMP] Already on {page.url[:80]} — not re-navigating "
+                        "(a fresh navigation would re-trigger the challenge)")
+        else:
+            logger.info(f"[DUMP] Opening {url}")
+            # Retry a slow first load rather than throwing away the attempt (and
+            # the user's attention, if they are standing by to click a challenge).
+            for attempt in (1, 2, 3):
+                try:
+                    await page.goto(url, wait_until="domcontentloaded",
+                                    timeout=settings.page_load_timeout)
+                    break
+                except Exception as e:
+                    logger.warning(f"[DUMP] Load attempt {attempt} failed: {str(e)[:120]}")
+                    if attempt == 3:
+                        raise
         await _wait_past_challenge(page, args.captcha_wait)
         await asyncio.sleep(2)  # let the page's own JS finish wiring the tabs
 
@@ -292,6 +328,10 @@ def main():
     p.add_argument("--user-data-dir")
     p.add_argument("--profile")
     p.add_argument("--cdp-port", type=int)
+    p.add_argument("--attach", action="store_true",
+                   help="Attach to the Chrome already on the debugging port instead of "
+                        "relaunching — use after solving a challenge by hand, so the "
+                        "solved session is not thrown away")
     p.add_argument("--captcha-wait", type=int, default=180,
                    help="Seconds to wait for a CAPTCHA to be solved")
     p.add_argument("--out", help="Write the raw probe JSON here")

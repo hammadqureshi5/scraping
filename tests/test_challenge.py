@@ -7,7 +7,7 @@ deep, which is what "the CAPTCHA keeps reappearing" actually was.
 
 from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
-    has_solvable_widget, is_soft_block,
+    has_solvable_widget, is_rate_limited, is_soft_block,
 )
 
 
@@ -119,3 +119,44 @@ def test_block_guidance_mentions_the_proxy_and_the_remedy():
 
 def test_block_guidance_without_a_proxy_says_direct():
     assert "direct connection" in block_guidance("cyber")
+
+
+# ── the SITE's own rate limiter (not Cloudflare) ─────────────
+# Measured on fastpeoplesearch: after its Cloudflare challenge was passed, the
+# site redirected to /rate-limited. Without this, the run would treat a page with
+# no results — and no prospect of any — as a normal search.
+def test_rate_limit_url_is_a_block():
+    assert classify_page(title="Rate Limited - FastPeopleSearch.com",
+                         url="https://www.fastpeoplesearch.com/rate-limited") == BLOCKED
+
+
+def test_rate_limit_detected_by_url_alone():
+    assert classify_page(title="", content="x" * 300,
+                         url="https://www.fastpeoplesearch.com/rate-limited") == BLOCKED
+
+
+def test_rate_limit_detected_by_title_alone():
+    assert classify_page(title="Too Many Requests", content="x" * 300) == BLOCKED
+
+
+def test_rate_limit_wins_over_challenge_scripts():
+    # A throttle page can still ship the challenge platform's scripts; waiting
+    # for a widget on it waits for nothing.
+    assert classify_page(title="Rate Limited", content="challenge-platform",
+                         url="https://www.fastpeoplesearch.com/rate-limited") == BLOCKED
+
+
+def test_is_rate_limited_distinguishes_the_cause():
+    assert is_rate_limited(url="https://www.fastpeoplesearch.com/rate-limited") is True
+    assert is_rate_limited(title="Rate Limited - FastPeopleSearch.com") is True
+    # A Cloudflare block is not a rate limit — different cause, same remedy.
+    assert is_rate_limited(title="Attention Required! | Cloudflare") is False
+    assert is_rate_limited(title="Just a moment...") is False
+
+
+def test_block_guidance_names_rate_limiting_when_that_is_the_cause():
+    msg = block_guidance("fps", "", rate_limited=True)
+    assert "rate-limiting" in msg.lower()
+    assert "vpn location" in msg.lower() or "exit ip" in msg.lower()
+    # And it must not misattribute it to Cloudflare.
+    assert "cloudflare" not in msg.lower()

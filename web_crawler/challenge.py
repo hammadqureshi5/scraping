@@ -39,6 +39,27 @@ BLOCK_CONTENT_MARKERS = (
     "error code: 1020",
     "access denied",
 )
+# The SITE's own throttle, which is not Cloudflare at all. FastPeopleSearch
+# redirects a too-busy IP to /rate-limited with the title "Rate Limited";
+# measured after its Cloudflare challenge had already been passed, so treating
+# only Cloudflare as a wall would leave the run cheerfully "searching" a page
+# that contains no results and never will. Like a block, the remedy is a
+# different IP (or waiting) — never more retries.
+RATE_LIMIT_TITLE_MARKERS = (
+    "rate limited",
+    "too many requests",
+    "slow down",
+)
+RATE_LIMIT_URL_MARKERS = (
+    "/rate-limited",
+    "/ratelimited",
+    "/too-many-requests",
+)
+RATE_LIMIT_CONTENT_MARKERS = (
+    "you have made too many requests",
+    "unusual amount of traffic",
+    "temporarily limited",
+)
 
 # A solvable interstitial.
 CHALLENGE_TITLE_MARKERS = (
@@ -103,6 +124,16 @@ def classify_page(title: str = "", content: str = "", url: str = "",
     if any(m in content_l for m in BLOCK_CONTENT_MARKERS):
         return BLOCKED
 
+    # The site's own rate limiter (not Cloudflare). Checked before the challenge
+    # markers: a throttle page can still ship the challenge platform's scripts,
+    # and waiting for a widget on it would be waiting for nothing.
+    if any(m in url_l for m in RATE_LIMIT_URL_MARKERS):
+        return BLOCKED
+    if any(m in title_l for m in RATE_LIMIT_TITLE_MARKERS):
+        return BLOCKED
+    if any(m in content_l for m in RATE_LIMIT_CONTENT_MARKERS):
+        return BLOCKED
+
     if "__cf_chl" in url_l or "cf_chl_rt_tk" in url_l:
         return CHALLENGE
     if any(m in title_l for m in CHALLENGE_TITLE_MARKERS):
@@ -145,11 +176,31 @@ def has_solvable_widget(content: str = "") -> bool:
     return any(m in content_l for m in WIDGET_MARKERS)
 
 
-def block_guidance(source: str = "", proxy: str = "") -> str:
+def is_rate_limited(title: str = "", content: str = "", url: str = "") -> bool:
+    """True for the *site's* own throttle page rather than a Cloudflare wall.
+
+    Worth distinguishing in the log because the cause differs — request volume
+    from this IP, often someone else's on a shared VPN exit — even though the
+    remedy (change IP or wait) is the same."""
+    title_l, content_l, url_l = (title or "").lower(), (content or "").lower(), (url or "").lower()
+    return (any(m in url_l for m in RATE_LIMIT_URL_MARKERS)
+            or any(m in title_l for m in RATE_LIMIT_TITLE_MARKERS)
+            or any(m in content_l for m in RATE_LIMIT_CONTENT_MARKERS))
+
+
+def block_guidance(source: str = "", proxy: str = "", rate_limited: bool = False) -> str:
     """The actionable message for a blocked run — one place, so the CLI, the GUI
     and the logs all say the same thing."""
     where = f" for {source}" if source else ""
     via = f" via proxy {proxy}" if proxy else " on your direct connection"
+    if rate_limited:
+        return (
+            f"The site is RATE-LIMITING this IP{where}{via} — it redirected to its own "
+            "'too many requests' page, which is the site throttling by IP, not a CAPTCHA. "
+            "On a shared VPN exit this is often someone else's traffic. Switch to a "
+            "different exit IP (another VPN location) or wait it out; retrying from the "
+            "same IP only extends it."
+        )
     return (
         f"Cloudflare is BLOCKING this IP{where}{via} (HTTP 403 with a block page, "
         "not a solvable CAPTCHA). Nothing client-side can get past it: "

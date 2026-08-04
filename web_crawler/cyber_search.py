@@ -12,7 +12,7 @@ import logging
 
 from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
-    has_solvable_widget, is_soft_block,
+    has_solvable_widget, is_rate_limited, is_soft_block,
 )
 from web_crawler.cyber_extractor import extract_profile_data, strip_age
 from web_crawler.form_fill import (
@@ -164,8 +164,20 @@ async def page_state(page, status: int = None) -> str:
 
 
 async def is_hard_block(page, status: int = None) -> bool:
-    """True when Cloudflare is refusing this IP rather than challenging it."""
+    """True when the IP is being refused (Cloudflare block or the site's own
+    rate limiter) rather than challenged."""
     return await page_state(page, status) == BLOCKED
+
+
+async def blocked_because_rate_limited(page) -> bool:
+    """True when the wall is the SITE's throttle rather than Cloudflare's, so the
+    log can name the real cause (and the remedy differs in wording only)."""
+    try:
+        return is_rate_limited(title=await page.title(),
+                               content=(await page.content())[:6000],
+                               url=getattr(page, "url", "") or "")
+    except Exception:
+        return False
 
 
 async def is_blocked_or_soft_blocked(page) -> bool:
@@ -433,7 +445,8 @@ async def search_property(page, target_name, address, city, state, settings) -> 
     # A Cloudflare *block* is not a CAPTCHA: report it at once rather than
     # waiting for a widget that will never appear.
     if await is_hard_block(page, status):
-        logger.error(f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+        logger.error(f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server,
+                                     await blocked_because_rate_limited(page))}")
         return "IP_BLOCKED"
 
     # Step 2: Handle Cloudflare challenge
@@ -447,7 +460,8 @@ async def search_property(page, target_name, address, city, state, settings) -> 
             # the row's remaining attempts on the same wall.
             if await is_blocked_or_soft_blocked(page) or await page_state(page) == CHALLENGE:
                 logger.error(
-                    f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+                    f"[SEARCH] {block_guidance('cyberbackgroundchecks', settings.proxy_server,
+                                     await blocked_because_rate_limited(page))}")
                 return "IP_BLOCKED"
             logger.error("[SEARCH] Could not solve Cloudflare challenge (timed out)")
             return "CHALLENGE_FAILED"
@@ -458,7 +472,8 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         if not await wait_for_challenge_to_clear(page, 45):
             if await is_blocked_or_soft_blocked(page):
                 logger.error(f"[SEARCH] The challenge will not clear for this IP — "
-                             f"{block_guidance('cyberbackgroundchecks', settings.proxy_server)}")
+                             f"{block_guidance('cyberbackgroundchecks', settings.proxy_server,
+                                     await blocked_because_rate_limited(page))}")
                 return "IP_BLOCKED"
             logger.error("[SEARCH] Still on challenge page after solving")
             return "CHALLENGE_FAILED"
