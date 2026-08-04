@@ -34,7 +34,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from playwright.async_api import async_playwright  # noqa: E402
 
 from web_crawler import chrome  # noqa: E402
-from web_crawler.config import CYBER_TARGET_URL, TARGET_URL, load_settings  # noqa: E402
+from web_crawler.config import (  # noqa: E402
+    CYBER_TARGET_URL, FPS_TARGET_URL, TARGET_URL, load_settings,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("dump_search_form")
@@ -236,7 +238,7 @@ def _report(probe: dict):
 
 async def main_async(args):
     settings = load_settings(args)
-    url = CYBER_TARGET_URL if args.source == "cyber" else TARGET_URL
+    url = {"cyber": CYBER_TARGET_URL, "fps": FPS_TARGET_URL}.get(args.source, TARGET_URL)
 
     # Authenticated proxies go through the same localhost relay the CLI uses —
     # Chrome's --proxy-server cannot carry credentials (see proxy_auth.py).
@@ -283,7 +285,7 @@ async def main_async(args):
 
 def main():
     p = argparse.ArgumentParser(description="Dump a target site's search-form structure.")
-    p.add_argument("--source", choices=["tps", "cyber"], default="tps")
+    p.add_argument("--source", choices=["tps", "cyber", "fps"], default="tps")
     p.add_argument("--proxy", help="Proxy as host:port or user:pass@host:port")
     p.add_argument("--proxy-auth", help="Proxy credentials as user:pass")
     p.add_argument("--chrome-path")

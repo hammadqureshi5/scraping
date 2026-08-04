@@ -123,7 +123,7 @@ def parse_args(argv=None):
     resume.add_argument("--no-resume", action="store_true",
                         help="Re-scrape rows even if already in results.csv")
     p.add_argument("--retry-failed", action="store_true",
-                   help="Re-process rows whose saved status is FAILED")
+                   help="Re-process rows whose saved status is FAILED or INPUT_ERROR")
 
     # Chrome / CDP
     p.add_argument("--chrome-path", help="Path to chrome.exe (auto-detected if omitted)")
@@ -278,10 +278,19 @@ def _select_rows(rows, settings):
 
     completed = load_completed_rows(settings.output_csv)  # {Input Row #: Status}
     if settings.retry_failed:
-        retryable = [n for n, s in completed.items() if s == STATUS_FAILED]
+        # INPUT_ERROR counts as retryable: it means the search data never reached
+        # the site's form, so — unlike NOT_FOUND — the row carries no finding
+        # about the address and is exactly what a re-run should pick up.
+        retry_statuses = (STATUS_FAILED, STATUS_INPUT_ERROR)
+        retryable = [n for n, s in completed.items() if s in retry_statuses]
         if retryable:
-            logger.info(f"[RESUME] --retry-failed: {len(retryable)} FAILED row(s) will be re-processed")
-        completed = {n: s for n, s in completed.items() if s != STATUS_FAILED}
+            by_status = {s: sum(1 for n, v in completed.items() if v == s)
+                         for s in retry_statuses}
+            detail = ", ".join(f"{count} {status}" for status, count in by_status.items()
+                               if count)
+            logger.info(f"[RESUME] --retry-failed: {len(retryable)} row(s) will be "
+                        f"re-processed ({detail})")
+        completed = {n: s for n, s in completed.items() if s not in retry_statuses}
 
     if completed and settings.resume:
         before = len(selected)

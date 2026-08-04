@@ -32,6 +32,7 @@ else:
 # ── Target Websites ─────────────────────────────────────────
 TARGET_URL = "https://www.truepeoplesearch.com/"
 CYBER_TARGET_URL = "https://www.cyberbackgroundchecks.com/"
+FPS_TARGET_URL = "https://www.fastpeoplesearch.com/"
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

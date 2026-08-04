@@ -200,3 +200,29 @@ def test_save_single_result_permission_error_falls_back(tmp_path, monkeypatch):
     # A timestamped fallback file was created instead.
     fallbacks = list(tmp_path.glob("results_*.csv"))
     assert len(fallbacks) == 1
+
+
+# ── INPUT_ERROR's rank among outcomes ───────────────────────
+# It means the search data never reached the site's form, so the row carries no
+# finding about the address: any real result must overwrite it, and it must be
+# picked up by --retry-failed (unlike NOT_FOUND, which is a real answer).
+def test_input_error_is_outranked_by_any_real_result():
+    assert storage._priority({"Status": "SUCCESS"}) > storage._priority({"Status": "INPUT_ERROR"})
+    assert storage._priority({"Status": "LOW_CONFIDENCE"}) > storage._priority({"Status": "INPUT_ERROR"})
+    assert storage._priority({"Status": "NOT_FOUND"}) > storage._priority({"Status": "INPUT_ERROR"})
+
+
+def test_input_error_ranks_alongside_failed():
+    assert storage._priority({"Status": "INPUT_ERROR"}) == storage._priority({"Status": "FAILED"})
+
+
+def test_a_real_result_replaces_an_input_error_row(tmp_path):
+    target = tmp_path / "results.csv"
+    save_single_result({"Input Row #": 7, "Target Name": "A",
+                        "Status": "INPUT_ERROR"}, str(target))
+    save_single_result({"Input Row #": 7, "Target Name": "A", "Agent Name": "Found Person",
+                        "Status": STATUS_SUCCESS}, str(target))
+    rows = list(csv.DictReader(target.open(newline="", encoding="utf-8")))
+    assert len(rows) == 1
+    assert rows[0]["Status"] == STATUS_SUCCESS
+    assert rows[0]["Agent Name"] == "Found Person"
