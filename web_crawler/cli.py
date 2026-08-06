@@ -36,6 +36,7 @@ from web_crawler.storage import (
     dedupe_results_file, export_xlsx, load_completed_rows, read_input_csv,
     save_single_result,
 )
+from web_crawler.timing import RowTimer, format_duration, summarize_rows
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,14 @@ def parse_args(argv=None):
     p.add_argument("--cdp-port", type=int, help="Chrome remote debugging port")
     p.add_argument("--proxy", help="Proxy as host:port, or user:pass@host:port for authenticated proxies")
     p.add_argument("--proxy-auth", help="Proxy credentials as user:pass (alternative to embedding them in --proxy)")
+    p.add_argument("--delay-min", type=float,
+                   help="Minimum seconds to pause between rows (default 3.0). Lower it to "
+                        "go faster; too low risks the site's own rate limiter.")
+    p.add_argument("--delay-max", type=float,
+                   help="Maximum seconds to pause between rows (default 7.0)")
+    p.add_argument("--captcha-timeout", type=int,
+                   help="Seconds to wait for a CAPTCHA solve. 0 = wait indefinitely "
+                        "(the default for --source tps, which pauses rather than skip a row)")
     p.add_argument("--proxy-file",
                    help="File of proxies (one per line) to rotate through when Cloudflare "
                         "blocks an exit IP. Defaults to proxies.txt if present.")
@@ -374,6 +383,21 @@ async def _run(settings, control=None):
         logger.error("[INIT] No rows found in CSV file")
         return
 
+    # truepeoplesearch pauses on a CAPTCHA rather than failing the row: the
+    # operator is notified and the run continues the moment it is solved. Waiting
+    # is only wasteful when something else could be tried, which is why this is
+    # not the policy for the other sources.
+    if settings.source == "tps" and not settings.captcha_block_until_solved:
+        # An explicit --captcha-timeout wins; only the untouched default (300) is
+        # replaced by "wait as long as it takes".
+        from web_crawler.config import DEFAULTS
+        timeout = (0 if settings.captcha_solve_timeout == DEFAULTS.captcha_solve_timeout
+                   else settings.captcha_solve_timeout)
+        settings = replace(settings, captcha_block_until_solved=True,
+                           captcha_solve_timeout=timeout)
+        logger.info("[INIT] truepeoplesearch: a CAPTCHA will PAUSE the run (with a "
+                    "notification) until solved, instead of failing the row.")
+
     logger.info(f"[INIT] CSV loaded: {len(rows)} total records")
     rows = _select_rows(rows, settings)
     if not rows:
@@ -381,6 +405,7 @@ async def _run(settings, control=None):
         return
 
     results, failed, not_found, input_errors = [], [], [], []
+    row_timers = []   # per-row RowTimer, so the run can report real speed
     # Proxy rotation list: used only when Cloudflare *blocks* an exit IP, which
     # no amount of CAPTCHA solving can fix.
     proxy_candidates = read_proxy_file(settings.proxy_file)
@@ -437,6 +462,8 @@ async def _run(settings, control=None):
                         f"{target_name} | {address}, {city}, {state}")
             logger.info(f"{'-' * 50}")
 
+            row_timer = RowTimer()
+            row_label = f"row {idx}/{len(rows)} (CSV #{csv_row_num}) {target_name}"
             success = False
             no_results = False
             input_error = False
@@ -445,7 +472,10 @@ async def _run(settings, control=None):
                 while attempt < settings.max_retries:
                     attempt += 1
                     logger.info(f"[ROW {idx}] Attempt {attempt}/{settings.max_retries}")
-                    data = await search_mod.search_property(page, target_name, address, city, state, settings)
+                    data = await search_mod.search_property(
+                        page, target_name, address, city, state, settings,
+                        **({"row_label": row_label, "timer": row_timer}
+                           if settings.source == "tps" else {}))
 
                     if data == "IP_BLOCKED":
                         # Cloudflare is refusing this exit IP outright (403 block
@@ -535,6 +565,10 @@ async def _run(settings, control=None):
                         stopped_early = True
                         break
 
+            row_timer.finish()
+            row_timers.append(row_timer)
+            logger.info(f"[TIME] Row {idx}: {row_timer.summary_line()}")
+
             if blocked_abort:
                 stopped_early = True
                 logger.error(f"[STOP] Run stopped at row {idx} — Cloudflare is blocking every "
@@ -589,6 +623,15 @@ async def _run(settings, control=None):
     logger.info(f"  Failed:           {len(failed)}")
     if failed:
         logger.info("    (re-run with --retry-failed to try these again)")
+    stats = summarize_rows(row_timers)
+    if stats["rows"]:
+        logger.info(f"  Time per row:     {format_duration(stats['work_avg'])} average "
+                    f"(excluding CAPTCHA waits), slowest "
+                    f"{format_duration(stats['slowest_work'])}")
+        logger.info(f"  Total work time:  {format_duration(stats['work_total'])}")
+        if stats["captcha_total"]:
+            logger.info(f"  CAPTCHA waiting:  {format_duration(stats['captcha_total'])} "
+                        f"(time spent waiting for a human — not scraper speed)")
     logger.info(f"  Output saved to:  {settings.output_csv}")
     logger.info("=" * 60)
 

@@ -16,6 +16,7 @@ from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
     has_solvable_widget, is_rate_limited, is_soft_block,
 )
+from web_crawler import notify
 from web_crawler.extractor import extract_profile_data
 from web_crawler.form_fill import (
     click_button, fill_input, first_visible, read_values, site_error_message,
@@ -26,6 +27,10 @@ from web_crawler.form_input import (
 )
 from web_crawler.records import (
     STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, score_name_match,
+)
+from web_crawler.timing import (
+    PHASE_CAPTCHA, PHASE_EXTRACT, PHASE_FORM, PHASE_NAVIGATE, PHASE_RESULTS,
+    PHASE_SUBMIT, RowTimer,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,6 +68,16 @@ SITE_ERROR_SELECTOR = '.error-message'
 # concluding it's a soft block. Measured: a real challenge shows its widget /
 # challenge-platform script within a couple of seconds.
 _NO_WIDGET_GRACE = 30
+# CAPTCHA wait cadence: poll often enough to resume promptly after the click,
+# and re-notify slowly enough not to be maddening.
+_CAPTCHA_POLL = 2
+_CAPTCHA_RENOTIFY = 20
+# Happy-path waits. These are ceilings, not sleeps — each returns the instant the
+# page is ready — but a ceiling that is too generous is what turns a missing
+# element into ten idle seconds, so the ones on the fast path are kept tight.
+_FORM_READY_WAIT = 8000      # homepage search widget
+_PANEL_READY_WAIT = 4000     # address panel after the tab click
+_FIELD_WAIT = 2500           # an input that should already be in the DOM
 # Selector that indicates a results list or a profile detail page has loaded.
 RESULTS_READY_SELECTOR = '.card, .person-detail, .result-item'
 # Selector that indicates a profile detail page (the page we extract from) loaded.
@@ -79,6 +94,33 @@ NO_RESULTS_MARKERS = (
     "couldn't find any results",
     "no records were found",
 )
+
+
+# One in-page read instead of several. page.content() serialises the WHOLE DOM
+# and ships it over CDP — on a results page that is megabytes, and the old code
+# did it three or four times per row (challenge check, block check, no-results
+# check). This slices inside the page and transfers a few KB, which is the
+# biggest per-row saving available without changing what we look at.
+_PROBE_JS = """
+() => ({
+  title: document.title || '',
+  head: (document.documentElement ? document.documentElement.outerHTML : '').slice(0, 6000),
+  text: (document.body ? document.body.innerText : '').slice(0, 20000),
+  url: location.href,
+})
+"""
+
+
+async def probe_page(page) -> dict:
+    """Title + first 6KB of HTML + visible text + URL, in one round trip.
+
+    Returns {} when the page cannot be read (navigating, closed); callers treat
+    that as "unknown", never as a good page."""
+    try:
+        return (await page.evaluate(_PROBE_JS)) or {}
+    except Exception as e:
+        logger.debug(f"[SEARCH] Page probe failed: {e}")
+        return {}
 
 
 async def is_cloudflare_challenge(page) -> bool:
@@ -116,11 +158,9 @@ async def is_cloudflare_challenge(page) -> bool:
 async def is_no_results_page(page) -> bool:
     """True on the site's 'no results' page. A genuinely empty result set should
     be recorded as NOT_FOUND and not retried."""
-    try:
-        content = (await page.content()).lower()
-        return any(marker in content for marker in NO_RESULTS_MARKERS)
-    except Exception:
-        return False
+    probe = await probe_page(page)
+    text = (probe.get("text") or "").lower()
+    return any(marker in text for marker in NO_RESULTS_MARKERS)
 
 
 async def is_blocked(page) -> bool:
@@ -156,14 +196,14 @@ async def page_state(page, status: int = None) -> str:
     See :mod:`web_crawler.challenge`: a solvable challenge and an outright IP
     block both arrive as HTTP 403 Cloudflare pages, and only the page's wording
     tells them apart."""
-    try:
-        title = await page.title()
-        content = (await page.content())[:6000]
-        url = getattr(page, "url", "") or ""
-    except Exception:
+    probe = await probe_page(page)
+    if not probe:
         # A page that can't be read (navigating, closed) is NOT a cleared page.
         return UNKNOWN
-    return classify_page(title=title, content=content, url=url, status=status)
+    return classify_page(title=probe.get("title", ""),
+                         content=probe.get("head", "") + probe.get("text", "")[:4000],
+                         url=probe.get("url") or getattr(page, "url", "") or "",
+                         status=status)
 
 
 async def is_hard_block(page, status: int = None) -> bool:
@@ -175,12 +215,9 @@ async def is_hard_block(page, status: int = None) -> bool:
 async def blocked_because_rate_limited(page) -> bool:
     """True when the wall is the SITE's throttle rather than Cloudflare's, so the
     log can name the real cause (and the remedy differs in wording only)."""
-    try:
-        return is_rate_limited(title=await page.title(),
-                               content=(await page.content())[:6000],
-                               url=getattr(page, "url", "") or "")
-    except Exception:
-        return False
+    probe = await probe_page(page)
+    return is_rate_limited(title=probe.get("title", ""), content=probe.get("head", ""),
+                           url=probe.get("url") or getattr(page, "url", "") or "")
 
 
 async def is_blocked_or_soft_blocked(page) -> bool:
@@ -188,14 +225,73 @@ async def is_blocked_or_soft_blocked(page) -> bool:
 
     Both mean "this exit IP is not getting through", which the caller answers by
     switching IP — not by spending the row's remaining retries."""
-    state = await page_state(page)
+    probe = await probe_page(page)
+    if not probe:
+        return False
+    state = classify_page(title=probe.get("title", ""), content=probe.get("head", ""),
+                          url=probe.get("url", ""))
     if state == BLOCKED:
         return True
-    try:
-        content = (await page.content())[:6000]
-    except Exception:
-        return False
-    return is_soft_block(state, content)
+    return is_soft_block(state, probe.get("head", ""))
+
+
+async def wait_until_captcha_solved(page, settings, row_label: str = "",
+                                    timer=None) -> bool:
+    """Hold the run until the CAPTCHA is actually solved — notifying the operator.
+
+    This is the truepeoplesearch policy: a CAPTCHA is not a reason to give up on
+    a row, it is a reason to *stop and ask*. Skipping ahead wastes the row and
+    (worse) risks recording a challenge page as "no results", so the wait is
+    unbounded by default (``captcha_solve_timeout <= 0``) and the operator is
+    notified — toast, beep, and the Chrome window brought forward — then nudged
+    again every ``_CAPTCHA_RENOTIFY`` seconds for as long as it takes.
+
+    A **block** is still not waited on: there is nothing to solve on a WAF block
+    or the site's rate-limit page, so those return False immediately and let the
+    caller report IP_BLOCKED.
+
+    Time spent here is charged to the CAPTCHA phase, never to work time, so it
+    can't distort the speed measurements.
+    """
+    budget = settings.captcha_solve_timeout
+    unlimited = budget is None or budget <= 0
+
+    await notify.captcha_detected(page, row_label, "truepeoplesearch")
+    if unlimited:
+        logger.warning("[CAPTCHA] Waiting indefinitely — the run will not move on "
+                       "until this is solved.")
+    else:
+        logger.info(f"[CAPTCHA] Waiting up to {budget}s for the solve.")
+
+    start = asyncio.get_event_loop().time()
+    last_beep = 0.0
+    while True:
+        elapsed = asyncio.get_event_loop().time() - start
+        if not unlimited and elapsed >= budget:
+            logger.error(f"[CAPTCHA] Timed out after {budget}s — challenge not solved")
+            if timer is not None:
+                timer.add(PHASE_CAPTCHA, elapsed)
+            return False
+        try:
+            state = await page_state(page)
+            if state == OK:
+                if timer is not None:
+                    timer.add(PHASE_CAPTCHA, elapsed)
+                await notify.captcha_cleared(elapsed)
+                return True
+            if state == BLOCKED:
+                logger.error("[CAPTCHA] This is a block page, not a solvable challenge — "
+                             "there is nothing here to solve.")
+                if timer is not None:
+                    timer.add(PHASE_CAPTCHA, elapsed)
+                return False
+        except Exception as e:
+            logger.debug(f"[CAPTCHA] Check error (normal during navigation): {e}")
+
+        if notify.should_beep_again(elapsed, last_beep, _CAPTCHA_RENOTIFY):
+            last_beep = elapsed
+            await notify.captcha_still_waiting(page, elapsed, row_label)
+        await asyncio.sleep(_CAPTCHA_POLL)
 
 
 async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
@@ -303,7 +399,8 @@ async def log_public_ip(page, proxy_server: str = "") -> str | None:
         return None
 
 
-async def search_property(page, target_name, address, city, state, settings) -> dict | None:
+async def search_property(page, target_name, address, city, state, settings,
+                          row_label: str = "", timer=None) -> dict | None:
     """Core scraping logic: navigate, fill form, submit, extract data.
 
     Returns an extracted data dict (with 'Status' and 'Match Score' set), or one
@@ -316,6 +413,7 @@ async def search_property(page, target_name, address, city, state, settings) -> 
 
     page_timeout = settings.page_load_timeout
     el_timeout = settings.element_timeout
+    timer = timer if timer is not None else RowTimer()
 
     city_state = city_state_query(city, state)
     logger.info(f"[SEARCH] Looking up: {target_name} at {address}, {city_state}")
@@ -326,7 +424,7 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         response = await page.goto(TARGET_URL, wait_until="domcontentloaded",
                                    timeout=page_timeout)
         status = response.status if response is not None else None
-        if not await wait_for_any(page, FORM_READY_SELECTOR, timeout=10000):
+        if not await wait_for_any(page, FORM_READY_SELECTOR, timeout=_FORM_READY_WAIT):
             logger.debug("[SEARCH] Search form not visible yet (possible challenge page)")
     except Exception as e:
         logger.error(f"[SEARCH] Failed to load homepage: {e}")
@@ -341,8 +439,11 @@ async def search_property(page, target_name, address, city, state, settings) -> 
 
     # Step 2: Handle Cloudflare challenge — wait for extension/manual solve
     if await is_cloudflare_challenge(page):
-        logger.info("[SEARCH] Cloudflare challenge detected, waiting for solve...")
-        solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
+        logger.info("[SEARCH] Cloudflare challenge detected.")
+        if settings.captcha_block_until_solved:
+            solved = await wait_until_captcha_solved(page, settings, row_label, timer)
+        else:
+            solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
             # A challenge still standing after the whole budget is not going to be
             # solved on this IP (NopeCHA solves a real Turnstile in seconds), so
@@ -403,18 +504,40 @@ async def search_property(page, target_name, address, city, state, settings) -> 
                        "navigating to the address-results URL directly.")
         return await search_by_address_url(page, target_name, address, city, state, settings)
 
-    # Step 6: Wait for results page
+    # Step 6: Wait for the results page — but classify it first.
+    #
+    # A challenge or block page has no result cards, so waiting for
+    # RESULTS_READY_SELECTOR on one spends the entire ceiling (15s) before any
+    # code looks at what the page actually is. One cheap probe first turns that
+    # into ~0.1s on exactly the rows that were slowest.
     try:
         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
-        await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
+        state_after_submit = await page_state(page)
+        if state_after_submit == OK:
+            await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
+        else:
+            logger.debug(f"[SEARCH] Post-submit page is {state_after_submit}; "
+                         "skipping the results wait")
     except Exception as e:
         logger.warning(f"[SEARCH] Timeout waiting for results: {e}")
 
     # Step 7: Post-search Cloudflare or blocks
+    if await is_hard_block(page):
+        logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server, await blocked_because_rate_limited(page))}")
+        return "IP_BLOCKED"
+
     if await is_cloudflare_challenge(page):
-        logger.info("[SEARCH] Post-search Cloudflare challenge — waiting for solve...")
-        solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
+        logger.info("[SEARCH] Post-search Cloudflare challenge.")
+        if settings.captcha_block_until_solved:
+            solved = await wait_until_captcha_solved(page, settings, row_label, timer)
+        else:
+            solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
         if not solved:
+            # Nothing solvable here (block / rate limit) means the IP is the
+            # problem: say so instead of burning the row's other attempts on it.
+            if await is_blocked_or_soft_blocked(page):
+                logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server, await blocked_because_rate_limited(page))}")
+                return "IP_BLOCKED"
             return None
         await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=10000)
 
@@ -465,7 +588,7 @@ async def activate_address_tab(page, el_timeout: int) -> bool:
     street box is actually visible. Falls back to the site's mobile toggle for
     narrow windows. Returns False if Address mode can't be confirmed.
     """
-    tab = await first_visible(page, ADDRESS_TAB_SELECTOR, timeout=el_timeout)
+    tab = await first_visible(page, ADDRESS_TAB_SELECTOR, timeout=_FIELD_WAIT)
     if tab is not None:
         try:
             await tab.click(timeout=el_timeout)
@@ -490,12 +613,14 @@ async def activate_address_tab(page, el_timeout: int) -> bool:
 
 async def _address_panel_ready(page, el_timeout: int) -> bool:
     """True once a *visible* street box exists inside an address panel."""
-    deadline = max(1, el_timeout // 500)
+    # Poll briefly: the panel is revealed by a local CSS change, so it is either
+    # there within a few hundred ms or the tab click did not take.
+    deadline = max(1, _PANEL_READY_WAIT // 250)
     for _ in range(deadline):
-        panel = await _visible_address_panel(page, timeout=500)
+        panel = await _visible_address_panel(page, timeout=250)
         if panel is not None:
             return True
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.25)
     return False
 
 
@@ -535,8 +660,8 @@ async def fill_address_form(page, address, city, state, el_timeout: int) -> str:
         return ("Address panel is not visible — cannot type the address "
                 "(the page may have changed or a challenge is showing).")
 
-    street_field = await first_visible(panel, STREET_INPUT_SELECTOR, timeout=el_timeout)
-    city_field = await first_visible(panel, CITY_INPUT_SELECTOR, timeout=el_timeout)
+    street_field = await first_visible(panel, STREET_INPUT_SELECTOR, timeout=_FIELD_WAIT)
+    city_field = await first_visible(panel, CITY_INPUT_SELECTOR, timeout=_FIELD_WAIT)
     if street_field is None or city_field is None:
         return (f"Address panel is missing an input "
                 f"(street box found: {street_field is not None}, "
@@ -568,11 +693,11 @@ async def submit_address_form(page, el_timeout: int) -> bool:
     Scoped to the panel on purpose: a page-wide ``button[type=submit]`` resolves
     to the Name panel's button, which submits a name search with an empty name.
     """
-    panel = await _visible_address_panel(page, timeout=el_timeout)
+    panel = await _visible_address_panel(page, timeout=_FIELD_WAIT)
     if panel is None:
         return False
     button = await first_visible(panel, 'button[type="submit"], input[type="submit"]',
-                                timeout=el_timeout)
+                                timeout=_FIELD_WAIT)
     if button is None:
         return False
     if await click_button(button, el_timeout, "the address submit button"):
@@ -630,13 +755,12 @@ async def process_results_page(page, target_name, settings) -> dict | None:
         return "NO_RESULTS"
 
     # Look for result links and click the best matching name
+    # No extra wait_for_selector here: the caller already waited for
+    # RESULTS_READY_SELECTOR, and repeating it cost another 10s on exactly the
+    # rows that have no cards (a genuine NOT_FOUND) — the empty rows were the
+    # slowest ones in the run.
     match_score = None  # stays None when we never scored a card (direct detail page)
     try:
-        try:
-            await page.wait_for_selector('.card, .person-detail, .result-item', timeout=10000)
-        except Exception:
-            logger.warning("[SEARCH] No clear result cards found, proceeding anyway.")
-
         if await page.locator('.person-detail, h1:has-text("Current Address")').count() > 0:
             logger.info("[SEARCH] Redirected directly to details page")
         else:

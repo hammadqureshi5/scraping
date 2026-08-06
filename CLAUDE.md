@@ -159,6 +159,40 @@ Also: the launched Chrome now passes `--disable-blink-features=AutomationControl
 `navigator.webdriver` already measured False (a manually launched Chrome + CDP
 attach doesn't set it), but the flag keeps it that way.
 
+### TPS policy: a CAPTCHA pauses the run; everything else is fast
+
+For `--source tps` only (`cli._run` sets it), a CAPTCHA **stops the run instead of
+failing the row**: `captcha_block_until_solved=True` and `captcha_solve_timeout=0`
+(wait indefinitely). `browser_search.wait_until_captcha_solved` notifies the
+operator — Windows toast + beep + Chrome brought to the front (`notify.py`) — and
+re-notifies every 20s until it clears. Skipping ahead wasted the row and risked
+recording a challenge page as "no results". A **block** is still never waited on:
+there is nothing to solve, so it returns `IP_BLOCKED` at once.
+
+Everything *except* the CAPTCHA wait is kept tight. What made rows slow, and what
+replaced it:
+
+- `page.content()` serialises the whole DOM over CDP and was called 3–4× per row
+  (challenge, block, no-results checks). `browser_search.probe_page` does one
+  `evaluate` returning title + first 6KB of HTML + visible text + URL.
+- The results wait ran even on a challenge/block page, which has no `.card` — a
+  full 15s ceiling on exactly the rows that were already lost. `page_state` is
+  checked first now, and the wait is skipped unless the page is `OK`.
+- `process_results_page` re-waited for `.card` for another 10s after the caller
+  had already waited for it — hit on every genuine NOT_FOUND row.
+- Fast-path ceilings (`_FORM_READY_WAIT`, `_PANEL_READY_WAIT`, `_FIELD_WAIT`) are
+  seconds, not the 15s `element_timeout`; they are ceilings, not sleeps.
+
+`timing.py` measures it: `RowTimer` keeps **work time and CAPTCHA time apart**, so
+a row where someone took two minutes to click a checkbox cannot flatter or spoil
+the speed numbers. Each row logs `[TIME] Row n: work=…`, and the run summary
+reports the average work time per row plus CAPTCHA waiting separately. Measured
+after these changes: ~2s from homepage to submitted search, ~2.2s to identify a
+blocked IP (it was ~15 min/row when a block was treated as a CAPTCHA).
+`--delay-min/--delay-max` tune the inter-row pause (default 3–7s), which for a
+long run dominates everything above — lower it only as far as the site's own rate
+limiter tolerates.
+
 ### Cloudflare challenges clear *after* a reload
 
 `wait_for_manual_captcha_solve` returning True is not enough: the challenge passes

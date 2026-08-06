@@ -153,6 +153,13 @@ class Settings:
     # move. Without a rotation list the full captcha_solve_timeout is honoured so
     # a human can still solve it in the window.
     challenge_stall_timeout: int = 90   # seconds
+    # truepeoplesearch policy: a CAPTCHA pauses the run instead of failing the
+    # row. 0 means "wait as long as it takes" — the operator is notified (toast +
+    # beep + the window brought forward) and the run resumes the moment it
+    # clears. Skipping ahead wasted the row and risked recording a challenge page
+    # as "no results", which is the opposite of what the data is for.
+    captcha_block_until_solved: bool = False
+    notify_on_captcha: bool = True
 
     # ── Browser ─────────────────────────────────────────────
     headless: bool = False              # keep False — manual CAPTCHA needs a window
@@ -200,6 +207,8 @@ _ENV_MAP = {
     "min_match_score": ("WEB_CRAWLER_MIN_MATCH_SCORE", float),
     "max_retries": ("WEB_CRAWLER_MAX_RETRIES", int),
     "captcha_solve_timeout": ("WEB_CRAWLER_CAPTCHA_TIMEOUT", int),
+    "request_delay_min": ("WEB_CRAWLER_DELAY_MIN", float),
+    "request_delay_max": ("WEB_CRAWLER_DELAY_MAX", float),
     "challenge_stall_timeout": ("WEB_CRAWLER_CHALLENGE_STALL", int),
 }
 
@@ -220,6 +229,9 @@ _CLI_MAP = {
     "require_vpn": "require_vpn",
     "skip_vpn_check": "skip_vpn_check",
     "source": "source",
+    "captcha_solve_timeout": "captcha_timeout",
+    "request_delay_min": "delay_min",
+    "request_delay_max": "delay_max",
 }
 
 _FIELD_NAMES = {f.name for f in fields(Settings)}
