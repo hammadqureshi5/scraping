@@ -72,6 +72,10 @@ _NO_WIDGET_GRACE = 30
 # and re-notify slowly enough not to be maddening.
 _CAPTCHA_POLL = 2
 _CAPTCHA_RENOTIFY = 20
+# How many times a challenge may be re-issued after looking solved before we call
+# it a loop. Cloudflare re-issuing instead of passing means the client/IP is being
+# rejected; more solving cannot fix that.
+_MAX_CHALLENGE_REISSUES = 2
 # Happy-path waits. These are ceilings, not sleeps — each returns the instant the
 # page is ready — but a ceiling that is too generous is what turns a missing
 # element into ten idle seconds, so the ones on the fast path are kept tight.
@@ -206,6 +210,28 @@ async def page_state(page, status: int = None) -> str:
                          status=status)
 
 
+async def light_state(page, status: int = None) -> str:
+    """Classify using only the URL and the title — no ``evaluate``.
+
+    Used while a CAPTCHA is on screen. ``probe_page`` runs a JS ``evaluate``,
+    which is a ``Runtime`` round trip into the page; doing that every couple of
+    seconds *while Cloudflare's Turnstile is measuring the client* is both
+    unnecessary and a plausible way to look automated. The URL and the title are
+    enough to see a challenge clear (the page reloads into a differently-titled
+    document), and the full probe is only used to confirm.
+    """
+    try:
+        title = await page.title()
+    except Exception:
+        return UNKNOWN
+    url = getattr(page, "url", "") or ""
+    state = classify_page(title=title, content="", url=url, status=status)
+    # With no body to look at, a title-less page tells us nothing either way.
+    if state == OK and not (title or "").strip():
+        return UNKNOWN
+    return state
+
+
 async def is_hard_block(page, status: int = None) -> bool:
     """True when the IP is being refused (Cloudflare block or the site's own
     rate limiter) rather than challenged."""
@@ -265,6 +291,8 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
 
     start = asyncio.get_event_loop().time()
     last_beep = 0.0
+    reissues = 0          # times the challenge came back after appearing to go
+    was_clearing = False
     while True:
         elapsed = asyncio.get_event_loop().time() - start
         if not unlimited and elapsed >= budget:
@@ -273,18 +301,41 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
                 timer.add(PHASE_CAPTCHA, elapsed)
             return False
         try:
-            state = await page_state(page)
+            state = await light_state(page)
             if state == OK:
-                if timer is not None:
-                    timer.add(PHASE_CAPTCHA, elapsed)
-                await notify.captcha_cleared(elapsed)
-                return True
-            if state == BLOCKED:
+                # Confirm with the full probe before believing it: the blank
+                # moment between the challenge and the page it reloads into also
+                # has no challenge markers.
+                if await page_state(page) == OK:
+                    if timer is not None:
+                        timer.add(PHASE_CAPTCHA, elapsed)
+                    await notify.captcha_cleared(elapsed)
+                    return True
+                was_clearing = True
+            elif state == BLOCKED:
                 logger.error("[CAPTCHA] This is a block page, not a solvable challenge — "
                              "there is nothing here to solve.")
                 if timer is not None:
                     timer.add(PHASE_CAPTCHA, elapsed)
                 return False
+            elif state == CHALLENGE and was_clearing:
+                # It looked solved and the challenge is back: Cloudflare is
+                # re-issuing rather than passing us. Solving it again will not
+                # help, so give up after a couple of rounds and let the caller
+                # change IP — this is the "CAPTCHA keeps reappearing" loop seen
+                # from the inside.
+                was_clearing = False
+                reissues += 1
+                logger.warning(f"[CAPTCHA] The challenge was re-issued "
+                               f"({reissues}x) instead of passing.")
+                if reissues >= _MAX_CHALLENGE_REISSUES:
+                    logger.error(
+                        "[CAPTCHA] Cloudflare keeps re-issuing this challenge rather than "
+                        "accepting it — that is a rejected client/IP, not an unsolved "
+                        "puzzle. Not waiting any longer.")
+                    if timer is not None:
+                        timer.add(PHASE_CAPTCHA, elapsed)
+                    return False
         except Exception as e:
             logger.debug(f"[CAPTCHA] Check error (normal during navigation): {e}")
 
@@ -399,6 +450,37 @@ async def log_public_ip(page, proxy_server: str = "") -> str | None:
         return None
 
 
+async def drop_challenge_cookies(page) -> int:
+    """Delete this site's in-progress challenge cookies (``cf_chl_*``).
+
+    A challenge that was started and never completed leaves state behind, and
+    handing that to the next challenge can make it fail again — one of the ways a
+    CAPTCHA appears to "keep coming back". A *passed* clearance
+    (``cf_clearance``) is left alone: that is the thing worth keeping."""
+    try:
+        context = page.context
+        cookies = await context.cookies()
+    except Exception:
+        return 0
+    targets = [c for c in cookies
+               if (c.get("name") or "").startswith("cf_chl")
+               and "truepeoplesearch" in (c.get("domain") or "")]
+    if not targets:
+        return 0
+    try:
+        session = await context.new_cdp_session(page)
+        for cookie in targets:
+            await session.send("Network.deleteCookies", {
+                "name": cookie["name"], "domain": cookie.get("domain"),
+                "path": cookie.get("path", "/")})
+        await session.detach()
+        logger.debug(f"[SEARCH] Dropped {len(targets)} stale challenge cookie(s)")
+        return len(targets)
+    except Exception as e:
+        logger.debug(f"[SEARCH] Could not drop challenge cookies: {e}")
+        return 0
+
+
 async def search_property(page, target_name, address, city, state, settings,
                           row_label: str = "", timer=None) -> dict | None:
     """Core scraping logic: navigate, fill form, submit, extract data.
@@ -417,6 +499,12 @@ async def search_property(page, target_name, address, city, state, settings,
 
     city_state = city_state_query(city, state)
     logger.info(f"[SEARCH] Looking up: {target_name} at {address}, {city_state}")
+
+    # A previous attempt's half-finished challenge leaves cf_chl_* cookies behind.
+    # Presenting those to a fresh challenge is a good way to fail it again, so
+    # they go before we navigate. cf_clearance is deliberately NOT touched: a
+    # valid one is what keeps later rows challenge-free.
+    await drop_challenge_cookies(page)
 
     # Step 1: Navigate to the homepage
     status = None
