@@ -7,32 +7,31 @@ echo   TruePeopleSearch Scraper - one-time setup
 echo ============================================================
 echo.
 
-REM --- Find a compatible Python (3.10 - 3.13). 3.14+ is too new: a required
-REM     dependency (greenlet) has no installer for it and would need a C++
-REM     compiler to build from source. ---
+REM --- Find a compatible Python (3.10 - 3.14). Playwright 1.55+ pulls a greenlet
+REM     with ready-made wheels for 3.14; the old 1.49 pin needed a C++ compiler
+REM     there, which is why setup used to refuse 3.14. ---
 set "PYEXE="
 where py >nul 2>nul
 if not errorlevel 1 (
-  for %%V in (3.13 3.12 3.11 3.10) do (
+  for %%V in (3.14 3.13 3.12 3.11 3.10) do (
     if not defined PYEXE (
       py -%%V -c "import sys" >nul 2>nul && set "PYEXE=py -%%V"
     )
   )
 )
 
-REM Fall back to plain 'python' only if it is in the 3.10-3.13 range.
+REM Fall back to plain 'python' only if it is in the 3.10-3.14 range.
 if not defined PYEXE (
-  for /f "delims=" %%P in ('python -c "import sys;print(1 if (3,10)<=sys.version_info<(3,14) else 0)" 2^>nul') do set "PYOK=%%P"
+  for /f "delims=" %%P in ('python -c "import sys;print(1 if (3,10)<=sys.version_info<(3,15) else 0)" 2^>nul') do set "PYOK=%%P"
   if "!PYOK!"=="1" set "PYEXE=python"
 )
 
 if not defined PYEXE (
   echo [ERROR] No compatible Python was found.
   echo.
-  echo This tool needs Python 3.10, 3.11, 3.12, or 3.13.
-  echo Python 3.14 is currently too new ^(a dependency has no installer for it^).
+  echo This tool needs Python 3.10 to 3.14.
   echo.
-  echo Please install Python 3.12 from:
+  echo Please install Python 3.13 or 3.14 from:
   echo    https://www.python.org/downloads/
   echo tick "Add python.exe to PATH" during install, then run setup.bat again.
   echo.

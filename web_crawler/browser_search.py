@@ -14,7 +14,7 @@ import logging
 
 from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
-    has_solvable_widget, is_rate_limited, is_soft_block,
+    has_solvable_widget, is_rate_limited, is_site_check, is_soft_block,
 )
 from web_crawler import notify
 from web_crawler.extractor import extract_profile_data
@@ -26,7 +26,7 @@ from web_crawler.form_input import (
     check_fields_landed, city_state_query, tps_address_url, tps_url_carries_query,
 )
 from web_crawler.records import (
-    STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, score_name_match,
+    STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, has_no_results_marker, score_name_match,
 )
 from web_crawler.timing import (
     PHASE_CAPTCHA, PHASE_EXTRACT, PHASE_FORM, PHASE_NAVIGATE, PHASE_RESULTS,
@@ -72,10 +72,13 @@ _NO_WIDGET_GRACE = 30
 # and re-notify slowly enough not to be maddening.
 _CAPTCHA_POLL = 2
 _CAPTCHA_RENOTIFY = 20
-# How many times a challenge may be re-issued after looking solved before we call
-# it a loop. Cloudflare re-issuing instead of passing means the client/IP is being
-# rejected; more solving cannot fix that.
-_MAX_CHALLENGE_REISSUES = 2
+# Re-issued challenges are NOT a reason to give up any more. Measured live
+# 2026-12-08 on a datacenter proxy: Cloudflare set cf_clearance and re-challenged
+# twice, then let the page through on the THIRD round (~55s). The old cap of 2
+# quit one round before success, called the IP "blocked", rotated proxy and threw
+# the clearance away — restarting the whole loop on another datacenter IP. The
+# cap now lives in Settings.challenge_max_reissues (0 = no cap, the default); a
+# real block page still ends the wait immediately.
 # Happy-path waits. These are ceilings, not sleeps — each returns the instant the
 # page is ready — but a ceiling that is too generous is what turns a missing
 # element into ten idle seconds, so the ones on the fast path are kept tight.
@@ -142,8 +145,14 @@ async def is_cloudflare_challenge(page) -> bool:
         url = (getattr(page, "url", "") or "").lower()
         if "__cf_chl" in url or "cf_chl_rt_tk" in url:
             return True
+        # truepeoplesearch's own /more/check page is answered the same way: it is
+        # something a person solves, and the run must wait for it.
+        if is_site_check(url=url):
+            return True
         title = (await page.title()).lower()
         content = (await page.content())[:3000].lower()
+        if is_site_check(title=title, content=content):
+            return True
         if "just a moment" in title:
             return True
         if "attention required" in title:
@@ -163,8 +172,8 @@ async def is_no_results_page(page) -> bool:
     """True on the site's 'no results' page. A genuinely empty result set should
     be recorded as NOT_FOUND and not retried."""
     probe = await probe_page(page)
-    text = (probe.get("text") or "").lower()
-    return any(marker in text for marker in NO_RESULTS_MARKERS)
+    # Not a plain substring test: "0 records found" is inside "20 records found".
+    return has_no_results_marker(probe.get("text") or "", NO_RESULTS_MARKERS)
 
 
 async def is_blocked(page) -> bool:
@@ -281,8 +290,13 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
     """
     budget = settings.captcha_solve_timeout
     unlimited = budget is None or budget <= 0
+    max_reissues = getattr(settings, "challenge_max_reissues", 0) or 0
 
-    await notify.captcha_detected(page, row_label, "truepeoplesearch")
+    site_check = is_site_check(url=getattr(page, "url", "") or "")
+    await notify.captcha_detected(
+        page, row_label, "truepeoplesearch",
+        hint=("TruePeopleSearch's own check: tap the shapes it asks for "
+              "(step 2 is a picture puzzle NopeCHA cannot solve)." if site_check else ""))
     if unlimited:
         logger.warning("[CAPTCHA] Waiting indefinitely — the run will not move on "
                        "until this is solved.")
@@ -318,21 +332,29 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
                 if timer is not None:
                     timer.add(PHASE_CAPTCHA, elapsed)
                 return False
+            elif state == CHALLENGE and not site_check and is_site_check(
+                    url=getattr(page, "url", "") or ""):
+                # Cloudflare passed and TPS's own check took over in the same
+                # wait (not a re-issue) — tell the operator what this one needs.
+                site_check = True
+                was_clearing = False
+                logger.warning("[CAPTCHA] Now on TruePeopleSearch's own check page — "
+                               "tap the shapes it asks for in the Chrome window.")
             elif state == CHALLENGE and was_clearing:
-                # It looked solved and the challenge is back: Cloudflare is
-                # re-issuing rather than passing us. Solving it again will not
-                # help, so give up after a couple of rounds and let the caller
-                # change IP — this is the "CAPTCHA keeps reappearing" loop seen
-                # from the inside.
+                # It looked solved and the challenge is back. On a datacenter IP
+                # Cloudflare routinely does this once or twice before passing
+                # (measured: through on round 3), so keep waiting — giving up
+                # here is what threw away a nearly-earned clearance. Only an
+                # explicit cap (challenge_max_reissues > 0) stops the wait.
                 was_clearing = False
                 reissues += 1
-                logger.warning(f"[CAPTCHA] The challenge was re-issued "
-                               f"({reissues}x) instead of passing.")
-                if reissues >= _MAX_CHALLENGE_REISSUES:
+                logger.info(f"[CAPTCHA] The challenge was re-issued ({reissues}x). "
+                            "Normal on datacenter IPs — it usually passes within 2-3 "
+                            "rounds. Still waiting.")
+                if max_reissues and reissues >= max_reissues:
                     logger.error(
-                        "[CAPTCHA] Cloudflare keeps re-issuing this challenge rather than "
-                        "accepting it — that is a rejected client/IP, not an unsolved "
-                        "puzzle. Not waiting any longer.")
+                        f"[CAPTCHA] Re-issued {reissues}x, the configured limit "
+                        "(challenge_max_reissues) — not waiting any longer.")
                     if timer is not None:
                         timer.add(PHASE_CAPTCHA, elapsed)
                     return False
@@ -343,6 +365,18 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
             last_beep = elapsed
             await notify.captcha_still_waiting(page, elapsed, row_label)
         await asyncio.sleep(_CAPTCHA_POLL)
+
+
+async def wait_for_solve(page, settings, row_label: str = "", timer=None) -> bool:
+    """Wait for whatever check is on screen, using the run's CAPTCHA policy.
+
+    With ``captcha_block_until_solved`` (the TPS default) that is the notifying,
+    pause-the-run wait; otherwise the bounded manual-solve wait. One entry point
+    so every place a check can appear — homepage, after submit, the direct-URL
+    fallback, in front of a profile page — behaves the same."""
+    if getattr(settings, "captcha_block_until_solved", False):
+        return await wait_until_captcha_solved(page, settings, row_label, timer)
+    return await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
 
 
 async def wait_for_manual_captcha_solve(page, timeout_seconds: int) -> bool:
@@ -424,29 +458,56 @@ async def log_public_ip(page, proxy_server: str = "") -> str | None:
     network stack, which is the same path the scrape uses, so the IP it reports
     is the one the target site actually sees.
     """
+    tag = f"via proxy {proxy_server}" if proxy_server else "direct connection"
+    errors = []
+    for url in IP_CHECK_URLS:
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            ip = parse_ip_body(await page.inner_text("body"))
+        except Exception as e:
+            errors.append(f"{url.split('/')[2]}: {str(e).splitlines()[0][:80]}")
+            continue
+        if ip:
+            logger.info(f"[IP] Outbound IP: {ip} ({tag})")
+            return ip
+        errors.append(f"{url.split('/')[2]}: no IP in the response")
+    # Every service failed. With a proxy that is usually the proxy itself, but
+    # not always (they have been seen refusing just one IP-check host).
+    logger.warning(f"[IP] Could not determine the outbound IP ({tag}): " + "; ".join(errors))
+    return None
+
+
+# IP-check services, tried in order. NOT api.ipify.org first: measured
+# 2026-12-08, every proxy in proxies.txt RESETs a tunnel to that one host while
+# tunnelling everything else (truepeoplesearch included) fine — so the run
+# logged "the proxy may be down" for working proxies, and with the IP unknown
+# the cf_clearance-vs-IP bookkeeping (cli.should_clear_cf_cookies) went blind.
+IP_CHECK_URLS = (
+    "https://ifconfig.me/ip",
+    "https://api.ipify.org?format=json",
+    "https://icanhazip.com/",
+)
+
+
+def parse_ip_body(body) -> str | None:
+    """Pure: pull a public IP out of an IP-check response (plain text or the
+    ``{"ip": ...}`` JSON shape). Returns None unless it really is an address."""
+    import ipaddress
     import json
 
+    text = (body or "").strip()
+    if not text:
+        return None
     try:
-        await page.goto("https://api.ipify.org?format=json",
-                        wait_until="domcontentloaded", timeout=15000)
-        body = (await page.inner_text("body")).strip()
-        try:
-            ip = json.loads(body).get("ip")
-        except (ValueError, AttributeError):
-            ip = body or None  # plain-text fallback
-        tag = f"via proxy {proxy_server}" if proxy_server else "direct connection"
-        logger.info(f"[IP] Outbound IP: {ip} ({tag})")
-        return ip
-    except Exception as e:
-        # With a proxy configured, a navigation failure here usually means the
-        # proxy itself is unreachable/unauthorized — surface that clearly.
-        if proxy_server:
-            logger.warning(
-                f"[IP] Could not reach IP check through proxy {proxy_server} — "
-                f"the proxy may be down or your IP is not whitelisted: {e}"
-            )
-        else:
-            logger.warning(f"[IP] Could not determine outbound IP: {e}")
+        data = json.loads(text)
+        if isinstance(data, dict):
+            text = str(data.get("ip") or "")
+    except ValueError:
+        pass
+    text = text.strip().split()[0] if text.strip() else ""
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
         return None
 
 
@@ -574,7 +635,8 @@ async def search_property(page, target_name, address, city, state, settings,
         logger.warning(
             "[SEARCH] Could not switch the homepage to Address mode — "
             "falling back to the site's own address-results URL.")
-        return await search_by_address_url(page, target_name, address, city, state, settings)
+        return await search_by_address_url(page, target_name, address, city, state, settings,
+                                           row_label, timer)
 
     filled = await fill_address_form(page, address, city, state, el_timeout)
     if filled != "OK":
@@ -590,7 +652,8 @@ async def search_property(page, target_name, address, city, state, settings,
     if not await submit_address_form(page, el_timeout):
         logger.warning("[SEARCH] Address submit button was unusable — "
                        "navigating to the address-results URL directly.")
-        return await search_by_address_url(page, target_name, address, city, state, settings)
+        return await search_by_address_url(page, target_name, address, city, state, settings,
+                                           row_label, timer)
 
     # Step 6: Wait for the results page — but classify it first.
     #
@@ -649,9 +712,10 @@ async def search_property(page, target_name, address, city, state, settings,
             return "INPUT_ERROR"
         logger.warning(f"[SEARCH] Results URL does not carry the searched address "
                        f"({page.url}) — retrying via the direct address URL.")
-        return await search_by_address_url(page, target_name, address, city, state, settings)
+        return await search_by_address_url(page, target_name, address, city, state, settings,
+                                           row_label, timer)
 
-    return await process_results_page(page, target_name, settings)
+    return await process_results_page(page, target_name, settings, row_label, timer)
 
 
 async def activate_address_tab(page, el_timeout: int) -> bool:
@@ -795,7 +859,7 @@ async def submit_address_form(page, el_timeout: int) -> bool:
 
 
 async def search_by_address_url(page, target_name, address, city, state,
-                                settings) -> dict | None:
+                                settings, row_label: str = "", timer=None) -> dict | None:
     """Fallback path: go straight to the URL the site's own submit builds.
 
     ``submitForm()`` turns an address search into a plain GET of
@@ -816,7 +880,11 @@ async def search_by_address_url(page, target_name, address, city, state,
         return None
 
     if await is_cloudflare_challenge(page):
-        if not await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout):
+        logger.info("[SEARCH] Check page on the direct address URL.")
+        if not await wait_for_solve(page, settings, row_label, timer):
+            if await is_hard_block(page):
+                logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server, await blocked_because_rate_limited(page))}")
+                return "IP_BLOCKED"
             return "CHALLENGE_FAILED"
     if await is_blocked(page):
         logger.warning("[SEARCH] Blocked on the direct address URL")
@@ -827,10 +895,11 @@ async def search_by_address_url(page, target_name, address, city, state,
         return "INPUT_ERROR"
 
     await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=settings.element_timeout)
-    return await process_results_page(page, target_name, settings)
+    return await process_results_page(page, target_name, settings, row_label, timer)
 
 
-async def process_results_page(page, target_name, settings) -> dict | None:
+async def process_results_page(page, target_name, settings, row_label: str = "",
+                               timer=None) -> dict | None:
     """Shared tail of both search paths: pick the best result card, open it, and
     extract the profile. Assumes the page already holds address-search results
     for the row being processed."""
@@ -910,6 +979,14 @@ async def process_results_page(page, target_name, settings) -> dict | None:
                         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
     except Exception:
         logger.info("[SEARCH] No clickable results, extracting from current page")
+
+    # TPS can put its own check (or Cloudflare) in front of the profile page too.
+    # Extracting from it would record a check page as the person's profile.
+    if await is_cloudflare_challenge(page):
+        logger.info("[SEARCH] Check page in front of the profile page.")
+        if not await wait_for_solve(page, settings, row_label, timer):
+            return "IP_BLOCKED" if await is_hard_block(page) else "CHALLENGE_FAILED"
+        await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
 
     # Extract profile data
     data = await extract_profile_data(page)

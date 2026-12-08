@@ -9,7 +9,7 @@ description = "Playwright-based TruePeopleSearch address-to-contact scraper"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "playwright==1.49.1",
+    "playwright>=1.55,<2",
     "openpyxl>=3.1",
 ]
 

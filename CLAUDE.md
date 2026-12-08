@@ -20,6 +20,9 @@ python -m web_crawler --input input.csv
 
 pytest                                 # run the unit test suite
 python tools/test_chrome_diag.py       # diagnostic: can Chrome launch with CDP on 9222?
+python tools/proxy_check.py --include-direct          # proxies alive? datacenter or residential?
+python tools/captcha_timeline.py --proxy user:pass@host:port --shots DIR
+                                       # who reloads the challenge, and does Cloudflare accept the solve?
 ```
 
 The run is interactive at the **VPN gate only** (prompts to enable the VPN); row
@@ -50,7 +53,15 @@ Tests live in `tests/` (pytest + pytest-asyncio); `tests/conftest.py` has a `Fak
 
 The defining design decision: the scraper does **not** use Playwright's own Chromium. Instead it relaunches a real Chrome with `--remote-debugging-port=9222` and connects via `connect_over_cdp`, preserving the profile's cookies and the **NopeCHA extension**, which is how CAPTCHAs get solved — there is no CAPTCHA-solving API. The browser is intentionally never closed at the end of a run.
 
-**Dedicated profile + scoped kill.** `Settings.user_data_dir` defaults to a project-local `.chrome-profile/` dir (config.py `_default_user_data_dir`), *not* the user's everyday `Chrome\User Data`. On launch we must close any Chrome already holding that user-data dir's lock (Chrome ignores the debugging-port flag otherwise), but `kill_project_chrome(user_data_dir)` scopes the kill to **only** the processes whose command line uses that dir — the user's other Chrome windows stay open. The matching is done by the pure, unit-tested `_pids_using_user_data_dir(processes, user_data_dir)` over a CIM process list (`_chrome_processes`). A brand-new `.chrome-profile/` is created on first run, with a one-time-setup warning to install NopeCHA + log in (the profile is empty otherwise). Override `--user-data-dir` (or `WEB_CRAWLER_USER_DATA_DIR`) to share your real profile instead. `default_user_data_dir()` still resolves the everyday `Chrome\User Data` path and is used as a fallback.
+**Dedicated profile + scoped kill.** `Settings.user_data_dir` defaults to a project-local `.chrome-profile/` dir (config.py `_default_user_data_dir`), *not* the user's everyday `Chrome\User Data`. On launch we must close any Chrome already holding that user-data dir's lock (Chrome ignores the debugging-port flag otherwise), but `kill_project_chrome(user_data_dir)` scopes the kill to **only** the processes whose command line uses that dir — the user's other Chrome windows stay open. The matching is done by the pure, unit-tested `_pids_using_user_data_dir(processes, user_data_dir)` over a CIM process list (`_chrome_processes`). A brand-new `.chrome-profile/` is created on first run, with a one-time-setup warning to install NopeCHA + log in (the profile is empty otherwise). `--user-data-dir` (or `WEB_CRAWLER_USER_DATA_DIR`) can point elsewhere, but **not** at the everyday `Chrome\User Data`: Chrome 136+ refuses `--remote-debugging-port` for the default dir, so the CDP port never opens (`is_default_chrome_dir` warns). `default_user_data_dir()` still resolves that path and is used as a fallback.
+
+**Start-Process does not quote.** Chrome is launched via PowerShell `Start-Process -ArgumentList`, which joins the array with bare spaces. Before `ps_argument_list` wrapped whitespace-containing args in double quotes, `--profile-directory=Profile 11` arrived as `--profile-directory=Profile` + a stray `11` (opened as a URL → a `chrome-error://` tab), so Chrome created a profile literally named `Profile` — and a user-data dir under a username with a space split the same way. If a launch ever shows a `chrome-error` tab or a profile name you didn't ask for, look here first.
+
+### Solver preflight (why the CAPTCHA "kept reappearing" on other PCs)
+
+`.chrome-profile/` is gitignored, so it is empty on every new machine and after a Windows reinstall — no NopeCHA, nothing solves the CAPTCHAs. The one machine where the profile had been set up by hand was the one where runs "just worked". `cli.ensure_captcha_solver` now runs once per run (not on proxy-rotation relaunches): it reads the launched profile's `Secure Preferences`/`Preferences` + `Extensions/` (`chrome.solver_state`, pure core `extension_state` → `enabled/disabled/missing`), and if NopeCHA isn't enabled it opens the Web Store page (or `chrome://extensions` when disabled), toasts/beeps, and polls the profile files — not stdin, so the GUI works — until it is enabled or `solver_setup_timeout` (900s, `WEB_CRAWLER_SOLVER_SETUP_TIMEOUT`) runs out; the run then continues in manual-solve mode. `--skip-solver-check` disables it. `--load-extension` is not an option: branded Chrome 137+ ignores it.
+
+**Python 3.14:** the old `playwright==1.49.1` pin pulled `greenlet==3.1.1`, which has no 3.14 wheel and needs MSVC to build — the reason setup.bat used to refuse 3.14. The pin is now `playwright>=1.55,<2`.
 
 ### Filling the search form (the #1 source of bogus "no results")
 
@@ -192,6 +203,47 @@ blocked IP (it was ~15 min/row when a block was treated as a CAPTCHA).
 `--delay-min/--delay-max` tune the inter-row pause (default 3–7s), which for a
 long run dominates everything above — lower it only as far as the site's own rate
 limiter tolerates.
+
+### The 2026-12 CAPTCHA loop: TPS's own check, early give-up, false NOT_FOUND
+
+Measured live with `tools/captcha_timeline.py` (navigates once, then only
+watches: every main-frame request's initiator, `cf-mitigated`, `Set-Cookie:
+cf_clearance`) through a datacenter proxy. Every proxy in `proxies.txt` is a
+datacenter IP (`tools/proxy_check.py`), which is why Cloudflare is so persistent.
+
+- **Cloudflare re-issues, then passes.** The invisible challenge solves itself
+  and `cf_clearance` is set, then Cloudflare's *own* script reloads and
+  re-challenges — twice — and lets the page through on round 3 (~55s). Our code
+  never reloads during the wait. The old hard cap (`_MAX_CHALLENGE_REISSUES = 2`)
+  quit one round before success, returned IP_BLOCKED, rotated proxy and dropped
+  the clearance: a self-made restart loop. Now `Settings.challenge_max_reissues`
+  (default 0 = no cap, `WEB_CRAWLER_CHALLENGE_MAX_REISSUES`); a real block page
+  still ends the wait at once. Once earned, the clearance sticks (next run:
+  HTTP 200, no challenge).
+- **TPS's own check page, `/more/check`.** Results/detail URLs 302 to
+  `/more/check?r=<path>` ("TruePeopleSearch | One moment"): step 1 is a Turnstile
+  TPS embeds, step 2 is TPS's picture puzzle ("Tap the 2 shapes with a hole in
+  them") that NopeCHA can't do — a person taps it; TPS then 302s back. It used to
+  classify as OK, so the flow waited for cards and re-navigated, minting a fresh
+  check each attempt. `challenge.is_site_check` (URL / title / text markers) now
+  makes it a CHALLENGE everywhere (`classify_page`, `is_cloudflare_challenge`),
+  it counts as a solvable widget (never a soft block), and
+  `browser_search.wait_for_solve` is used at all four places a check can appear
+  — homepage, after submit, the direct-URL fallback, in front of a profile page.
+  The notification says to tap the shapes.
+- **"0 records found" matched "20 records found".** A plain substring test
+  recorded every address with 10/20/30… results as NOT_FOUND (cyber had the same
+  trap with "0 results for"). `records.has_no_results_marker` requires the marker
+  to stand alone.
+- **api.ipify.org is refused by the proxies** (tunnels to it are RESET while
+  everything else works), which logged "proxy may be down" for working proxies
+  and left the cf_clearance-vs-IP bookkeeping blind. `IP_CHECK_URLS` tries
+  ifconfig.me first; `parse_ip_body` validates the answer. On rotation,
+  `cli.rotation_should_drop_clearance` keeps the clearance if the new proxy exits
+  from the same IP.
+
+Never run two scraper processes at once: they share one Chrome (port 9222, one
+profile), and each run's launch kills the other's browser mid-row.
 
 ### Cloudflare challenges clear *after* a reload
 

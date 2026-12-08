@@ -7,8 +7,24 @@ browser, so every function is directly unit-testable."""
 
 import difflib
 import logging
+import re
 
 logger = logging.getLogger(__name__)
+
+
+def has_no_results_marker(text, markers) -> bool:
+    """Pure: does *text* contain one of the site's "no results" phrases?
+
+    Each marker must stand on its own — not glued to a preceding digit, letter,
+    comma or period. A plain substring test made "0 records found" match inside
+    "2**0 records found**", so every address with 10, 20, 30… results was saved as
+    NOT_FOUND (caught live 2026-12-08: Ada Milby, "20 records found", recorded
+    NOT_FOUND). Same trap for cyber's "0 results for" inside "30 results for"."""
+    text_l = (text or "").lower()
+    for marker in markers or ():
+        if re.search(r"(?<![\w,.])" + re.escape(marker.lower()), text_l):
+            return True
+    return False
 
 # Canonical output column order — shared by all CSV/xlsx writers.
 # "Target Name" is the name requested in the input CSV; "Agent Name" is the

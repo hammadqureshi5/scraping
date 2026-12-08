@@ -26,9 +26,9 @@ hand, one time only:
 | You install (once) | Where to get it | Notes |
 |--------------------|-----------------|-------|
 | **Windows 10 or 11** | — | The tool only runs on Windows. |
-| **Python 3.12** | <https://www.python.org/downloads/> | ⚠️ **Use 3.12. Do NOT install 3.14** — it is too new and setup will fail. During install, **tick "Add python.exe to PATH"**. |
+| **Python 3.10 – 3.14** | <https://www.python.org/downloads/> | Any of these works (3.14 included). During install, **tick "Add python.exe to PATH"**. |
 | **Google Chrome** | <https://www.google.com/chrome/> | The tool uses your normal Chrome. |
-| **NopeCHA extension** | Chrome Web Store | Added to the Chrome profile you'll use. This solves the "verify you are human" checks automatically. |
+| **NopeCHA extension** | Chrome Web Store | Solves the "verify you are human" checks automatically. You do **not** add it to your normal Chrome: the scraper uses its own Chrome profile (the `.chrome-profile` folder), and on the first run on a computer it opens the NopeCHA page in that window — click **Add to Chrome** once and the run continues by itself. |
 | **Internet + proxy details** | Provided to you | A proxy address in the form `host:port` (for example `38.154.203.95:5863`). |
 
 The tool then installs the rest **for you** during Setup (see next section) — you
@@ -41,8 +41,8 @@ do **not** install those by hand:
 
 ## 2. One-time setup (do this once)
 
-1. Confirm the items in Section 1 are installed — especially **Python 3.12** and
-   **Chrome with NopeCHA**.
+1. Confirm the items in Section 1 are installed — especially **Python** and
+   **Chrome**. (NopeCHA is installed on the first run — see the table above.)
 2. Open the tool's folder and **double-click `setup.bat`**.
 3. A black window opens and installs everything automatically. This takes a few
    minutes the first time (it downloads a browser).
@@ -51,7 +51,7 @@ do **not** install those by hand:
 That's it — you never need to run `setup.bat` again unless you move the tool to a
 new computer.
 
-> **If setup says no compatible Python was found:** install **Python 3.12** from the
+> **If setup says no compatible Python was found:** install **Python 3.13 or 3.14** from the
 > link above (tick "Add python.exe to PATH"), then run `setup.bat` again.
 
 ---
@@ -136,11 +136,11 @@ There is also a **Summary** tab in the spreadsheet showing how many of each stat
 
 | Problem | What to do |
 |---------|-----------|
-| **Setup fails mentioning "greenlet" or "Visual C++"** | You're on **Python 3.14**. Install **Python 3.12** and run `setup.bat` again. |
-| **"No compatible Python was found"** | Install **Python 3.12** (tick "Add python.exe to PATH"), then re-run `setup.bat`. |
+| **Setup fails mentioning "greenlet" or "Visual C++"** | An old copy of the tool pinned Playwright 1.49. Update the tool (it now needs Playwright 1.55+) and run `setup.bat` again. |
+| **"No compatible Python was found"** | Install **Python 3.13 or 3.14** (tick "Add python.exe to PATH"), then re-run `setup.bat`. |
 | **`run_gui.bat` says "not set up yet"** | Run `setup.bat` first. |
 | **The spreadsheet won't update** | `results.xlsx` (or `results.csv`) is open in Excel. **Close it**, then run again. |
-| **Lots of CAPTCHAs / "verify you are human"** | Make sure **NopeCHA** is installed and turned on in the Chrome profile you selected. Solve any it misses by hand in the Chrome window. |
+| **Lots of CAPTCHAs / "verify you are human"** | Make sure **NopeCHA** is installed and turned on in the scraper's own Chrome window (the run checks this at start and opens the page if it is missing — new computer or Windows reinstall). If the CAPTCHA still reappears right after being solved, the proxy's IP is being rejected: switch to a residential proxy. Solve any it misses by hand in the Chrome window. |
 | **Everything comes back NOT_FOUND or FAILED** | Check your internet and that the **proxy** address is correct and active. |
 | **A row's Agent Name looks wrong / score is low** | That's why it's flagged **LOW_CONFIDENCE** — review it manually; the website may have listed a different person at that address. |
 | **Something else** | Take a screenshot of the **Progress** box and send it for support. |
@@ -151,7 +151,7 @@ There is also a **Summary** tab in the spreadsheet showing how many of each stat
 
 ```
 FIRST TIME (once):
-  1. Install Python 3.12  +  Chrome  +  NopeCHA extension
+  1. Install Python  +  Chrome  (NopeCHA: one click on the first run)
   2. Double-click  setup.bat   →  wait for "Setup complete!"
 
 EVERY LOOKUP:

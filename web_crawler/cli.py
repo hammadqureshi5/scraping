@@ -144,6 +144,9 @@ def parse_args(argv=None):
     p.add_argument("--proxy-file",
                    help="File of proxies (one per line) to rotate through when Cloudflare "
                         "blocks an exit IP. Defaults to proxies.txt if present.")
+    p.add_argument("--skip-solver-check", action="store_true",
+                   help="Do not check that the NopeCHA CAPTCHA solver is installed in the "
+                        "scraper's Chrome profile (CAPTCHAs then need solving by hand)")
 
     # VPN
     p.add_argument("--set-baseline", action="store_true",
@@ -200,6 +203,19 @@ def should_clear_cf_cookies(last_ip, current_ip) -> bool:
     if not last_ip or not current_ip:
         return False
     return last_ip != current_ip
+
+
+def rotation_should_drop_clearance(old_ip, new_ip) -> bool:
+    """Pure: after switching proxy, is the stored cf_clearance now stale?
+
+    Yes when the exit IP changed or can't be confirmed (a different proxy is
+    almost always a different IP, and a clearance from another IP is a bot
+    signal). No when the new proxy turns out to exit from the SAME IP — that
+    clearance was earned by this very IP, and throwing it away just means
+    solving the whole challenge again."""
+    if old_ip and new_ip and old_ip == new_ip:
+        return False
+    return True
 
 
 def _ip_state_file(settings) -> str:
@@ -314,7 +330,7 @@ def _select_rows(rows, settings):
     return selected
 
 
-async def _start_browser(pw, settings):
+async def _start_browser(pw, settings, control=None, check_solver=True):
     """Start the auth relay (if needed), launch Chrome, and connect over CDP.
 
     Returns ``(browser, context, page, proxy_relay)``. Extracted from ``_run`` so
@@ -331,7 +347,7 @@ async def _start_browser(pw, settings):
         logger.info(f"[PROXY] Authenticating to {settings.proxy_server} via local relay "
                     f"{proxy_relay.address}")
 
-    chrome.launch_chrome_with_profile(launch_settings)
+    launched = chrome.launch_chrome_with_profile(launch_settings)
 
     logger.info(f"[INIT] Connecting to Chrome via CDP on port {settings.cdp_port}...")
     browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{settings.cdp_port}")
@@ -352,7 +368,93 @@ async def _start_browser(pw, settings):
                 await p.close()
             except Exception:
                 pass
+    if launched and check_solver:
+        await ensure_captcha_solver(context, page, settings, *launched, control=control)
     return browser, context, page, proxy_relay
+
+
+async def ensure_captcha_solver(context, page, settings, user_data_dir, profile_dir,
+                                control=None, poll_seconds=2.0):
+    """Make sure NopeCHA is installed and enabled in the profile Chrome opened.
+
+    Every CAPTCHA is solved by that extension; without it a challenge just sits
+    on screen until someone clicks it, and on truepeoplesearch Cloudflare tends
+    to re-issue it on the next page anyway. The project's .chrome-profile is
+    gitignored, so it is empty on any new machine or after a Windows reinstall —
+    which is why the run "worked on one PC" and kept showing CAPTCHAs elsewhere.
+
+    When the solver is missing or disabled this opens the right page (the Web
+    Store listing, or chrome://extensions to switch it on), alerts the operator,
+    and waits — reading the profile files, not stdin, so the GUI works too —
+    until it is enabled or ``solver_setup_timeout`` runs out. Returns the final
+    state; the run continues either way (CAPTCHAs then need a manual solve)."""
+    if settings.skip_solver_check:
+        return None
+    state = chrome.solver_state(user_data_dir, profile_dir)
+    if state == chrome.SOLVER_ENABLED:
+        logger.info("[SOLVER] NopeCHA CAPTCHA solver is installed and enabled in profile "
+                    f"{profile_dir!r}")
+        return state
+
+    from web_crawler import notify
+
+    if state == chrome.SOLVER_MISSING:
+        target = chrome.NOPECHA_STORE_URL
+        action = "click 'Add to Chrome' on the NopeCHA page that just opened"
+    else:
+        target = "chrome://extensions/"
+        action = "switch NopeCHA ON in the chrome://extensions page that just opened"
+
+    logger.warning("!" * 60)
+    logger.warning(f"[SOLVER] The NopeCHA CAPTCHA solver is {state.upper()} in the scraper's "
+                   f"Chrome profile ({os.path.join(user_data_dir, profile_dir)}).")
+    logger.warning("[SOLVER] Without it every CAPTCHA has to be solved by hand, and it "
+                   "will keep coming back.")
+    logger.warning(f"[SOLVER] ONE-TIME SETUP: {action}. The run continues by itself once "
+                   "it is enabled.")
+    logger.warning("!" * 60)
+
+    setup_page = None
+    try:
+        setup_page = await context.new_page()
+        await setup_page.goto(target, wait_until="domcontentloaded", timeout=30000)
+    except Exception as e:
+        logger.warning(f"[SOLVER] Could not open {target} automatically ({e}); "
+                       "open it yourself in the scraper's Chrome window.")
+    if settings.notify_on_captcha:
+        notify.toast("CAPTCHA solver needs installing",
+                     "Install / enable NopeCHA in the scraper's Chrome window.")
+        notify.beep(3)
+        if setup_page is not None:
+            await notify.focus_page(setup_page)
+
+    loop = asyncio.get_event_loop()
+    start = loop.time()
+    timeout = max(0, settings.solver_setup_timeout)
+    while loop.time() - start < timeout:
+        if control is not None and control.stopped:
+            break
+        await asyncio.sleep(poll_seconds)
+        state = chrome.solver_state(user_data_dir, profile_dir)
+        if state == chrome.SOLVER_ENABLED:
+            logger.info("[SOLVER] NopeCHA is installed and enabled — continuing. Future "
+                        "runs on this machine will not ask again.")
+            break
+    else:
+        logger.error(f"[SOLVER] NopeCHA is still {state} after {timeout}s — continuing "
+                     "without it. CAPTCHAs will need to be solved by hand. "
+                     "(--skip-solver-check silences this check.)")
+
+    if setup_page is not None and state == chrome.SOLVER_ENABLED:
+        try:
+            await setup_page.close()
+        except Exception:
+            pass
+    try:
+        await page.bring_to_front()
+    except Exception:
+        pass
+    return state
 
 
 async def _stop_relay(proxy_relay):
@@ -423,7 +525,7 @@ async def _run(settings, control=None):
                                captcha_solve_timeout=settings.challenge_stall_timeout)
 
     async with async_playwright() as pw:
-        browser, context, page, proxy_relay = await _start_browser(pw, settings)
+        browser, context, page, proxy_relay = await _start_browser(pw, settings, control)
 
         search_mod = _get_search_module(settings.source)
         current_ip = await search_mod.log_public_ip(page, settings.proxy_server)
@@ -499,15 +601,22 @@ async def _run(settings, control=None):
                         # relaunch kills the browser holding the old relay's
                         # tunnels open, so its shutdown can finish promptly.
                         old_relay = proxy_relay
-                        browser, context, page, proxy_relay = await _start_browser(pw, settings)
+                        browser, context, page, proxy_relay = await _start_browser(
+                            pw, settings, control, check_solver=False)
                         await _stop_relay(old_relay)
                         new_ip = await search_mod.log_public_ip(page, settings.proxy_server)
-                        # The stored clearance belongs to the blocked IP.
-                        dropped = await clear_cf_cookies(context, page,
-                                                         _target_host(settings.source))
-                        if dropped:
-                            logger.info(f"[CF] Dropped {dropped} Cloudflare cookie(s) from the "
-                                        f"previous IP")
+                        # The stored clearance belongs to the blocked IP — unless
+                        # the new proxy exits from that same IP, in which case it
+                        # was earned here and is kept.
+                        if rotation_should_drop_clearance(_read_last_ip(settings), new_ip):
+                            dropped = await clear_cf_cookies(context, page,
+                                                             _target_host(settings.source))
+                            if dropped:
+                                logger.info(f"[CF] Dropped {dropped} Cloudflare cookie(s) "
+                                            f"from the previous IP")
+                        else:
+                            logger.info("[CF] New proxy exits from the same IP — keeping "
+                                        "the Cloudflare clearance already earned")
                         _write_last_ip(settings, new_ip)
                         attempt -= 1  # a proxy switch is not one of the row's retries
                         continue

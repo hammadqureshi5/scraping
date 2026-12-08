@@ -161,6 +161,80 @@ def resolve_profile_dir(user_data_dir, requested):
     return chosen
 
 
+# ── CAPTCHA solver (NopeCHA) presence ─────────────────────────
+# The whole CAPTCHA strategy rests on this one extension living in the launched
+# profile. The dedicated profile (.chrome-profile/) is gitignored, so it does not
+# survive a Windows reinstall and does not exist on a new machine — and a profile
+# without NopeCHA is exactly "the CAPTCHA keeps appearing and nothing solves it".
+NOPECHA_ID = "dknlfmjaanfblgfdfebhijalfmhmjjjo"
+NOPECHA_STORE_URL = f"https://chromewebstore.google.com/detail/{NOPECHA_ID}"
+
+SOLVER_ENABLED = "enabled"
+SOLVER_DISABLED = "disabled"
+SOLVER_MISSING = "missing"
+
+
+def extension_state(prefs_docs, installed_ids, ext_id=NOPECHA_ID):
+    """Pure: is *ext_id* installed and enabled in a profile?
+
+    *prefs_docs* are the parsed JSON of the profile's ``Secure Preferences`` and
+    ``Preferences`` (on Windows Chrome keeps extension settings in the former);
+    *installed_ids* are the directory names under ``<profile>/Extensions``.
+
+    An extension is disabled when its settings carry a non-empty
+    ``disable_reasons`` (an int bitmask in older Chrome, a list in newer) or the
+    legacy ``state: 0``. It is missing when neither the settings nor the
+    unpacked directory know about it."""
+    entry = None
+    for doc in prefs_docs or []:
+        if not isinstance(doc, dict):
+            continue
+        settings = ((doc.get("extensions") or {}).get("settings") or {})
+        if isinstance(settings, dict) and isinstance(settings.get(ext_id), dict):
+            entry = settings[ext_id]
+            break
+    if entry is not None:
+        if entry.get("disable_reasons") or entry.get("state") == 0:
+            return SOLVER_DISABLED
+        return SOLVER_ENABLED
+    if ext_id in set(installed_ids or []):
+        return SOLVER_ENABLED
+    return SOLVER_MISSING
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def solver_state(user_data_dir, profile_dir, ext_id=NOPECHA_ID):
+    """Read the profile's files and report :func:`extension_state` for NopeCHA."""
+    profile_path = os.path.join(user_data_dir, profile_dir)
+    docs = [_read_json(os.path.join(profile_path, name))
+            for name in ("Secure Preferences", "Preferences")]
+    try:
+        installed = os.listdir(os.path.join(profile_path, "Extensions"))
+    except OSError:
+        installed = []
+    return extension_state(docs, installed, ext_id)
+
+
+def is_default_chrome_dir(user_data_dir, default_dir=None):
+    """Pure-ish: does *user_data_dir* point at Chrome's everyday ``User Data``?
+
+    Chrome 136+ ignores ``--remote-debugging-port`` for the default user-data
+    dir (a security change), so sharing the everyday profile can no longer
+    work — the CDP port simply never opens."""
+    default_dir = default_user_data_dir() if default_dir is None else default_dir
+    if not user_data_dir or not default_dir:
+        return False
+    norm = lambda p: os.path.normcase(os.path.normpath(p))  # noqa: E731
+    return norm(user_data_dir) == norm(default_dir)
+
+
 def _pids_using_user_data_dir(processes, user_data_dir):
     """Pure: from a list of ``{"ProcessId", "CommandLine"}`` dicts, return the
     PIDs of the chrome.exe processes whose command line uses *user_data_dir*.
@@ -268,6 +342,30 @@ def wait_for_cdp_ready(port: int, timeout: int = 15) -> bool:
     return False
 
 
+def _ps_quote(text):
+    """Pure: *text* as a PowerShell single-quoted literal."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def ps_argument_list(args):
+    """Pure: render *args* for ``Start-Process -ArgumentList``.
+
+    Start-Process joins the array with plain spaces and does NOT quote the
+    elements, so ``--profile-directory=Profile 11`` reached Chrome as
+    ``--profile-directory=Profile`` plus a stray ``11`` (opened as a URL — the
+    ``chrome-error://`` tab). Chrome then made a profile called "Profile", and
+    on a machine whose Windows username has a space the --user-data-dir split
+    the same way. Any argument with whitespace is therefore wrapped in double
+    quotes, which Chrome's command-line parser strips again."""
+    rendered = []
+    for arg in args:
+        arg = str(arg)
+        if any(ch.isspace() for ch in arg) and not (arg.startswith('"') and arg.endswith('"')):
+            arg = f'"{arg}"'
+        rendered.append(_ps_quote(arg))
+    return ", ".join(rendered)
+
+
 def launch_chrome_with_profile(settings):
     """Launch Chrome with the user's profile and remote debugging enabled.
     Preserves all extensions, cookies, and saved sessions.
@@ -293,10 +391,18 @@ def launch_chrome_with_profile(settings):
     if not os.path.isdir(profile_path):
         os.makedirs(user_data_dir, exist_ok=True)
         logger.warning(
-            "[CHROME] First run with a fresh dedicated profile at %s. In the "
-            "Chrome window that opens, install the NopeCHA extension and log into "
-            "the site once — future runs reuse this profile.", user_data_dir,
+            "[CHROME] First run with a fresh dedicated profile at %s (new machine, "
+            "Windows reinstall, or the folder was deleted). The run will open the "
+            "NopeCHA page so you can install the CAPTCHA solver once — future runs "
+            "reuse this profile.", user_data_dir,
         )
+
+    if is_default_chrome_dir(user_data_dir):
+        logger.warning(
+            "[CHROME] --user-data-dir points at Chrome's everyday 'User Data' folder. "
+            "Chrome 136+ refuses remote debugging for that folder, so the CDP port "
+            "will not open. Leave --user-data-dir unset to use the project's own "
+            ".chrome-profile instead.")
 
     # MUST close any Chrome already using THIS profile first — otherwise the new
     # process just signals the running one and exits, so the debugging port never
@@ -345,8 +451,8 @@ def launch_chrome_with_profile(settings):
     # debugging port — launching as a child process tends to hand off to any
     # surviving Chrome instance instead, leaving 9222 unbound. It also means
     # Chrome stays open after the scrape (intentional — it's the user's browser).
-    chrome_args_string = ", ".join([f"'{a}'" for a in chrome_args_list])
-    ps_cmd = f'Start-Process -FilePath "{chrome_exe}" -ArgumentList {chrome_args_string}'
+    ps_cmd = (f"Start-Process -FilePath {_ps_quote(chrome_exe)} "
+              f"-ArgumentList {ps_argument_list(chrome_args_list)}")
     subprocess.run(
         ["powershell", "-Command", ps_cmd],
         capture_output=True, text=True, timeout=10,
@@ -355,6 +461,7 @@ def launch_chrome_with_profile(settings):
 
     if wait_for_cdp_ready(settings.cdp_port, timeout=20):
         logger.info(f"[CHROME] CDP port {settings.cdp_port} is ready")
+        return user_data_dir, profile_dir
     else:
         logger.error(f"[CHROME] CDP port {settings.cdp_port} not responding after 20s")
         raise RuntimeError(

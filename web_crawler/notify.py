@@ -107,12 +107,16 @@ async def focus_page(page) -> bool:
         return False
 
 
-async def captcha_detected(page, row_label: str = "", source: str = "") -> None:
-    """Announce a CAPTCHA that is now blocking the run."""
+async def captcha_detected(page, row_label: str = "", source: str = "",
+                           hint: str = "") -> None:
+    """Announce a CAPTCHA that is now blocking the run. *hint* names what this
+    particular check needs (e.g. TPS's picture puzzle), when known."""
     where = f" ({source})" if source else ""
-    body = f"{row_label} is waiting — solve the CAPTCHA in the Chrome window."
+    body = hint or f"{row_label} is waiting — solve the CAPTCHA in the Chrome window."
     logger.warning("!" * 60)
     logger.warning(f"[CAPTCHA] ACTION NEEDED{where}: solve the CAPTCHA in the Chrome window.")
+    if hint:
+        logger.warning(f"[CAPTCHA] {hint}")
     logger.warning(f"[CAPTCHA] The run is PAUSED on {row_label or 'this row'} and will "
                    "continue the moment it clears.")
     logger.warning("!" * 60)

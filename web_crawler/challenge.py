@@ -61,6 +61,28 @@ RATE_LIMIT_CONTENT_MARKERS = (
     "temporarily limited",
 )
 
+# truepeoplesearch's OWN bot check — not Cloudflare's. Measured 2026-12-08: a
+# results/detail URL 302s to /more/check?r=<original path> ("TruePeopleSearch |
+# One moment"). Step 1 is a Turnstile widget TPS embeds; step 2 is TPS's own
+# picture puzzle ("Tap the 2 shapes with a hole in them") that NopeCHA does not
+# know, so a person has to tap it. On success TPS 302s back to the original URL.
+# The page explains itself: "We ask this when a browser or network sends more
+# requests than people usually do." Unrecognised, it read as an ordinary page:
+# the scraper waited for result cards, then re-navigated — which minted a fresh
+# check every attempt, i.e. the CAPTCHA that "comes back again and again".
+SITE_CHECK_URL_MARKERS = (
+    "/more/check",
+)
+SITE_CHECK_TITLE_MARKERS = (
+    "| one moment",
+)
+SITE_CHECK_CONTENT_MARKERS = (
+    "one quick check",
+    "confirm you are a person to continue",
+    "tap the 2 shapes",
+    "sends more requests than people usually do",
+)
+
 # A solvable interstitial.
 CHALLENGE_TITLE_MARKERS = (
     "just a moment",
@@ -86,6 +108,11 @@ WIDGET_MARKERS = (
     "cf-turnstile-response",
     "g-recaptcha",
     "h-captcha",
+    # TPS's own check: its step-2 picture puzzle carries no Turnstile marker, but
+    # it is still something a person can solve — never a soft block. Its form
+    # posts back to /more/check, so that path is in the HTML of both steps.
+    "/more/check",
+    "one quick check",
 )
 
 OK = "OK"
@@ -134,6 +161,8 @@ def classify_page(title: str = "", content: str = "", url: str = "",
     if any(m in content_l for m in RATE_LIMIT_CONTENT_MARKERS):
         return BLOCKED
 
+    if is_site_check(title=title, content=content, url=url):
+        return CHALLENGE
     if "__cf_chl" in url_l or "cf_chl_rt_tk" in url_l:
         return CHALLENGE
     if any(m in title_l for m in CHALLENGE_TITLE_MARKERS):
@@ -154,6 +183,19 @@ def classify_page(title: str = "", content: str = "", url: str = "",
         return UNKNOWN
 
     return OK
+
+
+def is_site_check(title: str = "", content: str = "", url: str = "") -> bool:
+    """True on truepeoplesearch's own "One quick check" page (``/more/check``).
+
+    Separate from :func:`classify_page` so callers can tell the operator what to
+    do — tap the shapes — rather than just "solve the CAPTCHA"."""
+    title_l = (title or "").lower()
+    content_l = (content or "").lower()
+    url_l = (url or "").lower()
+    return (any(m in url_l for m in SITE_CHECK_URL_MARKERS)
+            or any(m in title_l for m in SITE_CHECK_TITLE_MARKERS)
+            or any(m in content_l for m in SITE_CHECK_CONTENT_MARKERS))
 
 
 def is_soft_block(state: str, content: str = "") -> bool:

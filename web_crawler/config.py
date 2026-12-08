@@ -160,6 +160,18 @@ class Settings:
     # as "no results", which is the opposite of what the data is for.
     captcha_block_until_solved: bool = False
     notify_on_captcha: bool = True
+    # How many times Cloudflare may re-issue a challenge (cf_clearance set, then
+    # challenged again) before the pause-until-solved wait gives up. 0 = never:
+    # measured on a datacenter proxy, it passed on the 3rd round, and the old
+    # hard-coded cap of 2 quit one round early and threw the clearance away.
+    challenge_max_reissues: int = 0
+    # Before the first row, confirm the CAPTCHA solver (NopeCHA) is installed and
+    # enabled in the launched profile; if not, open its Web Store page and wait
+    # (up to solver_setup_timeout seconds) for it to be installed. A fresh
+    # .chrome-profile has no extensions — the commonest reason the CAPTCHA
+    # "keeps reappearing" on a new or reinstalled machine.
+    skip_solver_check: bool = False
+    solver_setup_timeout: int = 900     # seconds
 
     # ── Browser ─────────────────────────────────────────────
     headless: bool = False              # keep False — manual CAPTCHA needs a window
@@ -210,6 +222,8 @@ _ENV_MAP = {
     "request_delay_min": ("WEB_CRAWLER_DELAY_MIN", float),
     "request_delay_max": ("WEB_CRAWLER_DELAY_MAX", float),
     "challenge_stall_timeout": ("WEB_CRAWLER_CHALLENGE_STALL", int),
+    "solver_setup_timeout": ("WEB_CRAWLER_SOLVER_SETUP_TIMEOUT", int),
+    "challenge_max_reissues": ("WEB_CRAWLER_CHALLENGE_MAX_REISSUES", int),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be
@@ -228,6 +242,7 @@ _CLI_MAP = {
     "retry_failed": "retry_failed",
     "require_vpn": "require_vpn",
     "skip_vpn_check": "skip_vpn_check",
+    "skip_solver_check": "skip_solver_check",
     "source": "source",
     "captcha_solve_timeout": "captcha_timeout",
     "request_delay_min": "delay_min",

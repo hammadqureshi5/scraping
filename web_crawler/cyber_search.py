@@ -120,8 +120,10 @@ async def is_cloudflare_challenge(page) -> bool:
 async def is_no_results_page(page) -> bool:
     """True on the site's 'no results' page."""
     try:
-        content = (await page.content()).lower()
-        return any(marker in content for marker in NO_RESULTS_MARKERS)
+        content = await page.content()
+        # Not a plain substring test: "0 results for" is inside "30 results for".
+        from web_crawler.records import has_no_results_marker
+        return has_no_results_marker(content, NO_RESULTS_MARKERS)
     except Exception:
         return False
 
@@ -256,29 +258,10 @@ async def wait_for_challenge_to_clear(page, seconds: int = 45) -> bool:
 
 
 async def log_public_ip(page, proxy_server: str = "") -> str | None:
-    """Fetch and log the current outbound public IP."""
-    import json
-
-    try:
-        await page.goto("https://api.ipify.org?format=json",
-                        wait_until="domcontentloaded", timeout=15000)
-        body = (await page.inner_text("body")).strip()
-        try:
-            ip = json.loads(body).get("ip")
-        except (ValueError, AttributeError):
-            ip = body or None
-        tag = f"via proxy {proxy_server}" if proxy_server else "direct connection"
-        logger.info(f"[IP] Outbound IP: {ip} ({tag})")
-        return ip
-    except Exception as e:
-        if proxy_server:
-            logger.warning(
-                f"[IP] Could not reach IP check through proxy {proxy_server} — "
-                f"the proxy may be down or your IP is not whitelisted: {e}"
-            )
-        else:
-            logger.warning(f"[IP] Could not determine outbound IP: {e}")
-        return None
+    """Fetch and log the current outbound public IP (same services and fallback
+    order as the TPS flow — see browser_search.IP_CHECK_URLS)."""
+    from web_crawler.browser_search import log_public_ip as _log_public_ip
+    return await _log_public_ip(page, proxy_server)
 
 
 async def _visible_address_panel(page, timeout: int = 5000):

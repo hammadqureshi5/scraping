@@ -125,3 +125,24 @@ def test_pick_profile_dir_keeps_request_when_nothing_exists():
 
 def test_pick_profile_dir_keeps_request_when_choice_is_ambiguous():
     assert pick_profile_dir("Profile 11", ["Profile 3", "Profile 7"]) == "Profile 11"
+
+
+# ── ps_argument_list: Start-Process does not quote its arguments ────────────
+# Unquoted, "--profile-directory=Profile 11" reached Chrome split in two, so it
+# created a profile named "Profile" and opened "11" as a URL.
+def test_ps_argument_list_quotes_args_with_spaces():
+    rendered = chrome.ps_argument_list(["--no-first-run", "--profile-directory=Profile 11"])
+    assert rendered == "'--no-first-run', '\"--profile-directory=Profile 11\"'"
+
+
+def test_ps_argument_list_quotes_a_user_data_dir_with_spaces():
+    rendered = chrome.ps_argument_list([r"--user-data-dir=C:\Users\John Smith\.chrome-profile"])
+    assert rendered == "'\"--user-data-dir=C:\\Users\\John Smith\\.chrome-profile\"'"
+
+
+def test_ps_argument_list_escapes_single_quotes():
+    assert chrome.ps_argument_list(["--x=O'Brien"]) == "'--x=O''Brien'"
+
+
+def test_ps_argument_list_does_not_double_quote():
+    assert chrome.ps_argument_list(['"a b"']) == "'\"a b\"'"
