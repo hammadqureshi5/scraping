@@ -272,6 +272,17 @@ after "View Details" with the page long since loaded:
 - A refused profile page (block or `/ratelimited`) is now `IP_BLOCKED` — it used
   to be read as "no person found" → FAILED → two immediate retries, i.e. more
   requests against an IP that was already throttled.
+- **Search from the page you're on.** The real ceiling is TPS's per-IP
+  *request-count* limiter, not timing. Every TPS page (results, profile,
+  homepage) carries the same header search widget as the homepage, so a row's
+  first attempt types the address into the current page's search bar
+  (`_try_search_bar_here`, guarded by the pure `can_search_from`: TPS host, a
+  real title, `classify_page == OK`) and submits — one page load fewer per row
+  (homepage → results → profile became results → profile). Falls back to the
+  homepage when the bar isn't there; retries (`fresh=attempt > 1`) always start
+  from the homepage. `--no-page-reuse` / `WEB_CRAWLER_REUSE_SEARCH_PAGE=0` turn
+  it off. Steps 5–8 live in `_submit_and_finish`, shared by both paths.
+  Verified live (rows logged "Searching from the current page's search bar").
 
 ### Cloudflare challenges clear *after* a reload
 
@@ -330,6 +341,16 @@ profile's "Phone Numbers" section:
     LandLine/Services
     Level 3 Communications LLC
     Last reported in November of 2026
+
+That is the client's (older-TPS) layout. The **live** profile page (Dec 2026)
+shows `(817) 924-2856 - Landline` / [`Possible Primary Phone`] /
+`Last reported Jul 2021` / `AT&T` — type on the number's line, date *before* a
+short carrier name (markup: `a.link-to-more[data-link-to-more=phone]`,
+`span.smaller` type, `span.dt-sb` lines). The parser accepts both orders (a
+block ends at the next number, the section at a heading such as "Full
+Background Report" / "Email Addresses"), and `normalize_last_reported` rewrites
+"Last reported Jul 2021" as "Last reported in July of 2021". Type and carrier
+are kept as the site words them ("Landline", "AT&T").
 
 `records.parse_phone_details` reads it from the profile's visible text (it
 stops at the first line no phone block can hold, so the next section is never

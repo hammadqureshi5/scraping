@@ -138,6 +138,9 @@ def parse_args(argv=None):
                         "go faster; too low risks the site's own rate limiter.")
     p.add_argument("--delay-max", type=float,
                    help="Maximum seconds to pause between rows (default 7.0)")
+    p.add_argument("--no-page-reuse", action="store_true",
+                   help="Load the homepage for every row instead of searching from the "
+                        "search bar of the page the previous row ended on")
     p.add_argument("--dwell-scale", type=float,
                    help="Multiply the 'reading' pauses on the results and profile pages "
                         "(default 1.0 = 12-18s and 9-15s). 0.5 = about 13s faster per row; "
@@ -580,7 +583,10 @@ async def _run(settings, control=None):
                     logger.info(f"[ROW {idx}] Attempt {attempt}/{settings.max_retries}")
                     data = await search_mod.search_property(
                         page, target_name, address, city, state, settings,
-                        **({"row_label": row_label, "timer": row_timer}
+                        # Retries start from a freshly loaded homepage; a first
+                        # attempt may use the search bar of the page it is on.
+                        **({"row_label": row_label, "timer": row_timer,
+                            "fresh": attempt > 1}
                            if settings.source == "tps" else {}))
 
                     if data == "IP_BLOCKED":

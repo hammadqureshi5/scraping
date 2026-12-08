@@ -99,6 +99,68 @@ def test_no_phones_gives_nothing():
     assert parse_phone_details(None) == []
 
 
+# ── the LIVE TPS layout (Dec 2026) ──────────────────────────
+# Captured from a real profile page: type on the number's line, the date BEFORE
+# the carrier, short carrier names, "Possible Primary Phone" on the first. The
+# old parser treated the date as a block's end, so it kept only the first phone.
+
+LIVE_TEXT = """Moises Example
+Age 37, Born June 1989
+(817) 555-0168
+Current Address
+1 Example St
+Phone Numbers
+Includes the current and past phone numbers for Moises Example.
+(817) 555-0168 - Wireless
+Possible Primary Phone
+Last reported Nov 2026
+AT&T
+(817) 555-0156 - Landline
+Last reported Jul 2021
+AT&T
+
+(586) 555-0185 - Wireless
+Last reported Mar 2026
+T-Mobile
+Full Background Report  Sponsored Link
+Arrest Records
+Email Addresses
+someone@example.com
+"""
+
+
+def test_live_layout_parses_every_phone():
+    entries = parse_phone_details(LIVE_TEXT)
+    assert [e["number"] for e in entries] == ["(817) 555-0168", "(817) 555-0156", "(586) 555-0185"]
+
+
+def test_live_layout_written_in_the_client_format():
+    assert format_phone_blocks(parse_phone_details(LIVE_TEXT)) == (
+        "(817) 555-0168\nWireless\nAT&T\nLast reported in November of 2026\n\n"
+        "(817) 555-0156\nLandline\nAT&T\nLast reported in July of 2021\n\n"
+        "(586) 555-0185\nWireless\nT-Mobile\nLast reported in March of 2026")
+
+
+def test_live_layout_stops_before_the_ad_block():
+    last = parse_phone_details(LIVE_TEXT)[-1]
+    assert last["carrier"] == "T-Mobile"   # not "Full Background Report…"
+
+
+def test_summary_number_above_the_section_is_not_counted_twice():
+    assert len(parse_phone_details(LIVE_TEXT)) == 3
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Last reported Nov 2026", "Last reported in November of 2026"),
+    ("Last reported Sep. 2019", "Last reported in September of 2019"),
+    ("Last reported in March of 2016", "Last reported in March of 2016"),   # already client format
+    ("Last reported recently", "Last reported recently"),                 # unknown: kept
+])
+def test_normalize_last_reported(raw, expected):
+    from web_crawler.records import normalize_last_reported
+    assert normalize_last_reported(raw) == expected
+
+
 # ── format / merge ──────────────────────────────────────────
 
 def test_round_trip_reproduces_the_client_format():

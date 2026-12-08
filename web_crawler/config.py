@@ -176,6 +176,12 @@ class Settings:
     detail_dwell_min: float = 9.0
     detail_dwell_max: float = 15.0
     dwell_scale: float = 1.0
+    # Search each row from the search bar of the page the previous row left us
+    # on (results/profile page) instead of reloading the homepage: one page load
+    # fewer per row, so the IP stays under TPS's request-count rate limit for
+    # longer. Falls back to the homepage whenever that page isn't usable, and
+    # retries always start from the homepage. --no-page-reuse turns it off.
+    reuse_search_page: bool = True
     # Before the first row, confirm the CAPTCHA solver (NopeCHA) is installed and
     # enabled in the launched profile; if not, open its Web Store page and wait
     # (up to solver_setup_timeout seconds) for it to be installed. A fresh
@@ -240,6 +246,7 @@ _ENV_MAP = {
     "detail_dwell_min": ("WEB_CRAWLER_DETAIL_DWELL_MIN", float),
     "detail_dwell_max": ("WEB_CRAWLER_DETAIL_DWELL_MAX", float),
     "dwell_scale": ("WEB_CRAWLER_DWELL_SCALE", float),
+    "reuse_search_page": ("WEB_CRAWLER_REUSE_SEARCH_PAGE", lambda v: _parse_bool(v)),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be
@@ -338,6 +345,16 @@ def _apply_env(settings: Settings) -> Settings:
     return replace(settings, **updates) if updates else settings
 
 
+def _parse_bool(value) -> bool:
+    """Env-var boolean: 1/true/yes/on → True, 0/false/no/off → False."""
+    v = str(value).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"not a boolean: {value!r}")
+
+
 def load_settings(args=None) -> Settings:
     """Build a :class:`Settings` from defaults → environment → CLI args.
 
@@ -367,6 +384,9 @@ def load_settings(args=None) -> Settings:
     elif resume_flag:
         updates["resume"] = True
     # else: keep the default (True)
+
+    if get("no_page_reuse", False):
+        updates["reuse_search_page"] = False
 
     final = replace(settings, **updates) if updates else settings
     # Split a combined user:pass@host:port --proxy (and any --proxy-auth) into

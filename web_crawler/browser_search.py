@@ -605,8 +605,63 @@ async def drop_challenge_cookies(page) -> int:
         return 0
 
 
+def can_search_from(url: str, title: str = "") -> bool:
+    """Pure: is the current page a normal truepeoplesearch page whose own search
+    bar the next row can use, instead of reloading the homepage?
+
+    Every TPS page (results, profile, homepage) carries the same search widget
+    as the homepage — the results page even keeps the Address tab selected — so
+    typing the next address into it is what a person does, and it saves one of
+    the three page loads per row. That matters because TPS rate-limits by
+    request count per IP. Never from a check page, a block / rate-limit page, a
+    blank (mid-navigation) page, or another site (the IP-check page)."""
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    if not (host == "truepeoplesearch.com" or host.endswith(".truepeoplesearch.com")):
+        return False
+    if not (title or "").strip():
+        return False
+    return classify_page(title=title, url=url) == OK
+
+
+async def _search_bar_present(page) -> bool:
+    """Quick check that the page shows the address search widget (or its tab)."""
+    if await _visible_address_panel(page, timeout=500) is not None:
+        return True
+    return await first_visible(page, ADDRESS_TAB_SELECTOR, timeout=500) is not None
+
+
+async def _try_search_bar_here(page, address, city, state, settings) -> bool:
+    """Fill the current page's search bar for the next row. True when the
+    address is in the boxes and ready to submit; False means "use the homepage"."""
+    try:
+        title = await page.title()
+    except Exception:
+        return False
+    if not can_search_from(getattr(page, "url", "") or "", title):
+        return False
+    if not await _search_bar_present(page):
+        logger.debug("[SEARCH] No search bar on this page — loading the homepage")
+        return False
+    if not await activate_address_tab(page, _CLICK_FALLBACK_WAIT):
+        logger.info("[SEARCH] Could not switch this page's search bar to Address — "
+                    "loading the homepage instead")
+        return False
+    filled = await fill_address_form(page, address, city, state, _CLICK_FALLBACK_WAIT)
+    if filled != "OK":
+        logger.info(f"[SEARCH] This page's search bar did not take the address ({filled}) "
+                    "— loading the homepage instead")
+        return False
+    logger.info("[SEARCH] Searching from the current page's search bar (no homepage reload)")
+    return True
+
+
 async def search_property(page, target_name, address, city, state, settings,
-                          row_label: str = "", timer=None) -> dict | None:
+                          row_label: str = "", timer=None, fresh: bool = False) -> dict | None:
     """Core scraping logic: navigate, fill form, submit, extract data.
 
     Returns an extracted data dict (with 'Status' and 'Match Score' set), or one
@@ -629,6 +684,15 @@ async def search_property(page, target_name, address, city, state, settings,
     # they go before we navigate. cf_clearance is deliberately NOT touched: a
     # valid one is what keeps later rows challenge-free.
     await drop_challenge_cookies(page)
+
+    # Step 0: Search from the page we are already on, when it allows it. Saves a
+    # homepage load (a third of the row's requests). Retries (*fresh*) always
+    # start from a freshly loaded homepage, as before.
+    if not fresh and getattr(settings, "reuse_search_page", True):
+        timer.enter(PHASE_FORM)
+        if await _try_search_bar_here(page, address, city, state, settings):
+            return await _submit_and_finish(page, target_name, address, city, state,
+                                            settings, row_label, timer)
 
     # Step 1: Navigate to the homepage
     timer.enter(PHASE_NAVIGATE)
@@ -710,6 +774,19 @@ async def search_property(page, target_name, address, city, state, settings,
         # recorded as fact. Report it as an input error instead.
         logger.error(f"[SEARCH] {filled}")
         return "INPUT_ERROR"
+
+    return await _submit_and_finish(page, target_name, address, city, state,
+                                    settings, row_label, timer)
+
+
+async def _submit_and_finish(page, target_name, address, city, state, settings,
+                             row_label: str = "", timer=None):
+    """Steps 5–8, shared by the homepage path and the search-bar-here path:
+    submit the filled address panel, classify what comes back, and process the
+    results page."""
+    page_timeout = settings.page_load_timeout
+    el_timeout = settings.element_timeout
+    timer = timer if timer is not None else RowTimer()
 
     # Step 5: Submit the address panel's own button (#btnSubmit-d-addr). A
     # page-wide button[type=submit] would hit the Name panel's button, which

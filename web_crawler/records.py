@@ -76,8 +76,26 @@ _SECTION_END_PREFIXES = (
     "email", "current address", "previous address", "past address", "address",
     "possible relatives", "relatives", "possible associates", "associates",
     "other observed names", "also seen as", "aka", "background report",
+    "full background report", "criminal records report", "sponsored",
     "view all", "view full", "neighbors", "related to", "used to live",
 )
+_MONTHS = {m[:3].lower(): m for m in (
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December")}
+_LAST_REPORTED_RE = re.compile(
+    r"^last\s+reported\s+(?:in\s+)?([a-z]+)\.?\s+(?:of\s+)?(\d{4})\s*$", re.IGNORECASE)
+
+
+def normalize_last_reported(line: str) -> str:
+    """Pure: "Last reported Nov 2026" (the live site, Dec 2026) → "Last reported
+    in November of 2026" (the client's sheet). Anything unrecognised is kept."""
+    m = _LAST_REPORTED_RE.match((line or "").strip())
+    if not m:
+        return (line or "").strip()
+    month = _MONTHS.get(m.group(1)[:3].lower())
+    if not month:
+        return line.strip()
+    return f"Last reported in {month} of {m.group(2)}"
 
 
 def _digits(number: str) -> str:
@@ -100,8 +118,14 @@ def parse_phone_details(text: str) -> list:
             start = i + 1
             break
 
+    # Two layouts are accepted, because both are real:
+    #   client's sheet (older TPS):  number / type / carrier / "Last reported in July of 2021"
+    #   live TPS, Dec 2026:          "number - Landline" / [Possible Primary Phone] /
+    #                                "Last reported Jul 2021" / carrier
+    # So inside a block the lines may come in either order; a block ends at the
+    # next phone line, and the section ends at a heading or a line no block can
+    # hold.
     entries, seen, cur = [], set(), None
-    done = False   # current block already has its "Last reported" line
     for ln in lines[start:]:
         if not ln:
             continue
@@ -111,7 +135,6 @@ def parse_phone_details(text: str) -> list:
             number = f"({m.group(1)}) {m.group(2)}-{m.group(3)}"
             rest = m.group(4).strip(" -•|\t")
             cur = {"number": number, "type": "", "carrier": "", "last_reported": ""}
-            done = False
             if rest and rest.lower() in PHONE_TYPES:
                 cur["type"] = rest
             if _digits(number) not in seen:
@@ -120,19 +143,20 @@ def parse_phone_details(text: str) -> list:
             continue
         if cur is None:
             continue            # anything before the first phone line
-        if low.startswith("last reported"):
-            if not cur["last_reported"]:
-                cur["last_reported"] = ln
-            done = True
-            continue
-        if done or low.startswith(_SECTION_END_PREFIXES):
+        if low.startswith(_SECTION_END_PREFIXES):
             break
+        if low.startswith("last reported"):
+            if cur["last_reported"]:
+                break           # a second date with no number: not a phone block
+            cur["last_reported"] = normalize_last_reported(ln)
+            continue
         if low in PHONE_TYPES and not cur["type"]:
             cur["type"] = ln
             continue
         if low.startswith(("primary", "possible primary", "current")) and len(ln) < 30:
             continue
-        if cur["type"] and not cur["carrier"] and "@" not in ln and len(ln) <= 120:
+        if (cur["type"] or cur["last_reported"]) and not cur["carrier"] \
+                and "@" not in ln and len(ln) <= 120:
             cur["carrier"] = ln
             continue
         break   # a line no phone block can contain: the section is over
