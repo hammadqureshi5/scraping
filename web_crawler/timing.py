@@ -69,8 +69,24 @@ class RowTimer:
         """Context manager timing a block into *name*."""
         return _PhaseTimer(self, name)
 
+    def enter(self, name: str):
+        """Close the running span (if any) and start timing *name*.
+
+        Lets a long async flow mark each step with one line instead of nesting
+        everything in ``with`` blocks; whatever span is open when the flow
+        returns early is closed by :meth:`finish`."""
+        self.stop_span()
+        self._current = _PhaseTimer(self, name).start()
+
+    def stop_span(self):
+        current = getattr(self, "_current", None)
+        if current is not None:
+            current.stop()
+            self._current = None
+
     def finish(self):
         """Stop the row clock. Idempotent."""
+        self.stop_span()
         if self._end is None:
             self._end = self._clock()
         return self.total
@@ -111,14 +127,34 @@ class _PhaseTimer:
         self._timer = timer
         self._name = name
         self._started = None
+        self._captcha_at_start = 0.0
 
     def __enter__(self):
         self._started = self._timer._clock()
+        self._captcha_at_start = self._timer.captcha
         return self
 
     def __exit__(self, *exc):
-        self._timer.add(self._name, self._timer._clock() - self._started)
+        self.stop()
         return False
+
+    # start()/stop() for async code where a `with` block would mean
+    # re-indenting a long flow; same semantics as entering/leaving the block.
+    def start(self):
+        return self.__enter__()
+
+    def stop(self):
+        """Record the span. Any CAPTCHA wait that happened inside it is already
+        counted under "captcha", so it is subtracted here — otherwise a span
+        containing a two-minute solve would masquerade as slow work."""
+        if self._started is None:
+            return 0.0
+        elapsed = self._timer._clock() - self._started
+        if self._name != PHASE_CAPTCHA:
+            elapsed -= (self._timer.captcha - self._captcha_at_start)
+        self._started = None
+        self._timer.add(self._name, elapsed)
+        return elapsed
 
     # Same object works for `async with`, so async flows read identically.
     async def __aenter__(self):

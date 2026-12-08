@@ -9,7 +9,10 @@ place to look."""
 import json
 import logging
 
-from web_crawler.records import _is_site_email, _is_valid_record
+from web_crawler.records import (
+    _is_site_email, _is_valid_record, format_phone_blocks, merge_phone_details,
+    parse_phone_details,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -188,8 +191,33 @@ async def extract_from_html(page) -> dict | None:
         return None
 
 
+async def _page_text(page) -> str:
+    """The page's visible text in one round trip ("" if unreadable)."""
+    try:
+        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+    except Exception:
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+async def add_phone_details(page, data: dict) -> dict:
+    """Rewrite data["Phone Numbers"] as the client's phone blocks — number, line
+    type, carrier, "Last reported in …", blank line between phones — read from
+    the profile's "Phone Numbers" section. Numbers the structured extraction
+    found but the text parse missed are kept as bare blocks."""
+    numbers = [n.strip() for n in (data.get("Phone Numbers") or "").split("|") if n.strip()]
+    details = parse_phone_details(await _page_text(page))
+    merged = merge_phone_details(numbers, details)
+    if merged:
+        data["Phone Numbers"] = format_phone_blocks(merged)
+        with_detail = sum(1 for e in merged if e.get("type") or e.get("last_reported"))
+        logger.info(f"[EXTRACT] {len(merged)} phone(s), {with_detail} with type/carrier/date")
+    return data
+
+
 async def extract_profile_data(page) -> dict | None:
-    """Main extraction entry point. Tries JSON-LD first, falls back to HTML."""
+    """Main extraction entry point. Tries JSON-LD first, falls back to HTML,
+    then formats the phones as detail blocks."""
     data = await extract_from_json_ld(page)
     if data and not _is_valid_record(data):
         logger.info("[EXTRACT] JSON-LD record has no name or phones — discarding")
@@ -197,4 +225,6 @@ async def extract_profile_data(page) -> dict | None:
     if not data:
         logger.info("[EXTRACT] JSON-LD failed, trying HTML fallback")
         data = await extract_from_html(page)
+    if data:
+        data = await add_phone_details(page, data)
     return data

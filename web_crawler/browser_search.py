@@ -88,7 +88,12 @@ _FIELD_WAIT = 2500           # an input that should already be in the DOM
 # Selector that indicates a results list or a profile detail page has loaded.
 RESULTS_READY_SELECTOR = '.card, .person-detail, .result-item'
 # Selector that indicates a profile detail page (the page we extract from) loaded.
-DETAIL_READY_SELECTOR = 'h1, .person-detail, script[type="application/ld+json"]'
+# (No `script[type="application/ld+json"]` here: a <script> is never visible, and
+# as the first match in document order it used to stall every detail wait 15s.)
+DETAIL_READY_SELECTOR = 'h1, .person-detail'
+# Ceiling for the fallback clicks on a results entry. Playwright's default (30s)
+# turned one unclickable element into half a minute of nothing.
+_CLICK_FALLBACK_WAIT = 5000
 
 # Phrases the site shows on a genuinely empty result set. Detection requires a
 # marker phrase (not just "0 cards found") so a selector drift can't silently
@@ -193,14 +198,72 @@ async def is_blocked(page) -> bool:
 
 
 async def wait_for_any(page, selector: str, timeout: int) -> bool:
-    """Wait until any element matching the (comma-separated) CSS selector becomes
-    visible. Returns True if found, False on timeout — never raises. Replaces
-    blind sleeps: we proceed the instant the page is ready, capped at *timeout*."""
+    """Wait until ANY element matching the (comma-separated) CSS selector is
+    visible. Returns True if found, False on timeout — never raises.
+
+    Not ``page.wait_for_selector(selector, state="visible")``: that latches onto
+    the FIRST match in document order and waits for *that one* to become
+    visible. Measured 2026-12-08: on every profile page the first match of
+    DETAIL_READY_SELECTOR is the JSON-LD ``<script>`` in <head> (never visible),
+    and on every results page the first ``.card`` is the hidden "Search
+    Neighbors" modal — so both waits ran their full 15s ceiling on every row
+    while the page had been ready for over ten seconds. Filtering to visible
+    elements first makes the wait return the moment any of them shows."""
     try:
-        await page.wait_for_selector(selector, timeout=timeout, state="visible")
+        await page.locator(selector).filter(visible=True).first.wait_for(
+            state="visible", timeout=timeout)
         return True
     except Exception:
         return False
+
+
+# Results are ready when the page states its count ("23 records found for …") or
+# shows an entry's "View Details" — read from the text, so it holds whatever
+# markup TPS wraps its result entries in (they are no longer `.card`s; the one
+# `.card` left on the page is the hidden "Search Neighbors" modal).
+_RESULTS_READY_JS = r"""() => {
+  const t = document.body ? document.body.innerText : '';
+  return /\brecords? found\b/i.test(t) || /view details/i.test(t)
+      || /could not find any records|no records were found|no results found/i.test(t);
+}"""
+
+
+async def wait_for_results(page, timeout: int) -> bool:
+    """Wait until the results page has rendered its count / entries (or its
+    no-results message). Returns False on timeout — never raises."""
+    try:
+        await page.wait_for_function(_RESULTS_READY_JS, timeout=timeout)
+        return True
+    except Exception:
+        return await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=500)
+
+
+def pick_dwell(low: float, high: float, scale: float = 1.0, rng=None) -> float:
+    """Pure: how long to linger on a page, in seconds.
+
+    A random value in [low, high] times *scale*, never negative. Lingering
+    replaced the accidental 15s dead waits above with a deliberate, randomised
+    "reading" pause, so the row is faster but does not jump straight from page
+    to page; *scale* (``--dwell-scale``) shrinks or stretches it in one knob."""
+    import random
+    rng = rng or random
+    low, high = (low or 0.0), (high or 0.0)
+    if high < low:
+        low, high = high, low
+    return max(0.0, rng.uniform(low, high) * (scale if scale is not None else 1.0))
+
+
+async def linger(settings, which: str) -> float:
+    """Pause like a reader on the current page. *which* is "results" or
+    "detail"; the bounds come from Settings (``results_dwell_*`` /
+    ``detail_dwell_*``)."""
+    seconds = pick_dwell(getattr(settings, f"{which}_dwell_min", 0.0),
+                         getattr(settings, f"{which}_dwell_max", 0.0),
+                         getattr(settings, "dwell_scale", 1.0))
+    if seconds > 0:
+        logger.info(f"[SEARCH] Reading the {which} page for {seconds:.1f}s")
+        await asyncio.sleep(seconds)
+    return seconds
 
 
 async def page_state(page, status: int = None) -> str:
@@ -568,6 +631,7 @@ async def search_property(page, target_name, address, city, state, settings,
     await drop_challenge_cookies(page)
 
     # Step 1: Navigate to the homepage
+    timer.enter(PHASE_NAVIGATE)
     status = None
     try:
         response = await page.goto(TARGET_URL, wait_until="domcontentloaded",
@@ -631,6 +695,7 @@ async def search_property(page, target_name, address, city, state, settings,
     # submitForm() picks the search type from which .search-type span carries
     # .search-type-selected. So the tab must really be activated, and the fill
     # must be scoped to the visible address panel.
+    timer.enter(PHASE_FORM)
     if not await activate_address_tab(page, el_timeout):
         logger.warning(
             "[SEARCH] Could not switch the homepage to Address mode — "
@@ -649,6 +714,7 @@ async def search_property(page, target_name, address, city, state, settings,
     # Step 5: Submit the address panel's own button (#btnSubmit-d-addr). A
     # page-wide button[type=submit] would hit the Name panel's button, which
     # submits the *name* search with an empty name.
+    timer.enter(PHASE_SUBMIT)
     if not await submit_address_form(page, el_timeout):
         logger.warning("[SEARCH] Address submit button was unusable — "
                        "navigating to the address-results URL directly.")
@@ -665,7 +731,7 @@ async def search_property(page, target_name, address, city, state, settings,
         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
         state_after_submit = await page_state(page)
         if state_after_submit == OK:
-            await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
+            await wait_for_results(page, timeout=el_timeout)
         else:
             logger.debug(f"[SEARCH] Post-submit page is {state_after_submit}; "
                          "skipping the results wait")
@@ -690,7 +756,7 @@ async def search_property(page, target_name, address, city, state, settings,
                 logger.error(f"[SEARCH] {block_guidance('truepeoplesearch', settings.proxy_server, await blocked_because_rate_limited(page))}")
                 return "IP_BLOCKED"
             return None
-        await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=10000)
+        await wait_for_results(page, timeout=10000)
 
     if await is_blocked(page):
         logger.warning("[SEARCH] Blocked after search submission")
@@ -894,7 +960,7 @@ async def search_by_address_url(page, target_name, address, city, state,
                      f"(landed on {page.url}) — recording an input error.")
         return "INPUT_ERROR"
 
-    await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=settings.element_timeout)
+    await wait_for_results(page, timeout=settings.element_timeout)
     return await process_results_page(page, target_name, settings, row_label, timer)
 
 
@@ -905,11 +971,17 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
     for the row being processed."""
     page_timeout = settings.page_load_timeout
     el_timeout = settings.element_timeout
+    if timer is not None:
+        timer.enter(PHASE_RESULTS)
 
     # Genuinely empty result set — record NOT_FOUND, never retry.
     if await is_no_results_page(page):
         logger.info("[SEARCH] Site reports no results for this address")
         return "NO_RESULTS"
+
+    # Read the list like a person would before opening one — a deliberate,
+    # randomised pause in place of the 15s dead wait that used to sit here.
+    await linger(settings, "results")
 
     # Look for result links and click the best matching name
     # No extra wait_for_selector here: the caller already waited for
@@ -921,7 +993,11 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
         if await page.locator('.person-detail, h1:has-text("Current Address")').count() > 0:
             logger.info("[SEARCH] Redirected directly to details page")
         else:
-            result_cards = page.locator('.card, .result-item, div[class*="row mb-3"]')
+            # Visible entries only: the page's one remaining `.card` is the hidden
+            # "Search Neighbors" modal, and clicking it (the old "alternate") sat
+            # out Playwright's 30s default click timeout.
+            result_cards = page.locator(
+                '.card, .result-item, div[class*="row mb-3"]').filter(visible=True)
             count = await result_cards.count()
 
             if count == 0:
@@ -936,6 +1012,7 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
             else:
                 best_score = -1
                 best_link = None
+                best_card = None
                 best_name = ""
                 for i in range(count):
                     card = result_cards.nth(i)
@@ -953,6 +1030,7 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
                         if not await link.is_visible():
                             link = card.locator('a').first
                         best_link = link
+                        best_card = card
                         best_name = card_name
 
                 logger.info(f"[SEARCH] Best match: '{best_name}' with score {best_score:.2f} "
@@ -970,13 +1048,17 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
                 else:
                     logger.warning("[SEARCH] Found best match but no clickable link. Trying alternate.")
                     try:
-                        await result_cards.nth(0).click()
+                        # The best entry itself (not "entry #1", which was the
+                        # hidden modal), with a short ceiling instead of 30s.
+                        await best_card.click(timeout=_CLICK_FALLBACK_WAIT)
                         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
                         await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
                     except Exception:
                         logger.warning("[SEARCH] Could not click card, trying first link found.")
-                        await page.locator('a[href*="/find/person/"]').first.click()
+                        await page.locator('a[href*="/find/person/"]').filter(
+                            visible=True).first.click(timeout=_CLICK_FALLBACK_WAIT)
                         await page.wait_for_load_state("domcontentloaded", timeout=page_timeout)
+                        await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
     except Exception:
         logger.info("[SEARCH] No clickable results, extracting from current page")
 
@@ -988,7 +1070,20 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
             return "IP_BLOCKED" if await is_hard_block(page) else "CHALLENGE_FAILED"
         await wait_for_any(page, DETAIL_READY_SELECTOR, timeout=el_timeout)
 
+    # A refused profile page (Cloudflare block, or TPS's /ratelimited page) has
+    # no person on it. Reading it anyway produced "no person found" -> FAILED ->
+    # an immediate retry, i.e. three more requests per row against an IP that
+    # was already being throttled. Report the block so the run rotates or stops.
+    if await is_hard_block(page):
+        logger.error(f"[SEARCH] Profile page refused — {block_guidance('truepeoplesearch', settings.proxy_server, await blocked_because_rate_limited(page))}")
+        return "IP_BLOCKED"
+
+    # Glance over the profile before moving on (deliberate, randomised).
+    await linger(settings, "detail")
+
     # Extract profile data
+    if timer is not None:
+        timer.enter(PHASE_EXTRACT)
     data = await extract_profile_data(page)
     if isinstance(data, dict):
         if match_score is not None:

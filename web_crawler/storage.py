@@ -15,6 +15,7 @@ import csv
 import datetime
 import logging
 import os
+import re
 
 from web_crawler.records import OUTPUT_FIELDNAMES, STATUS_SUCCESS
 
@@ -288,7 +289,143 @@ _STATUS_STYLE = {
 }
 
 
-def export_xlsx(csv_path: str, xlsx_path: str) -> bool:
+# ── The client's own sheet layout ───────────────────────────
+# The client keeps one sheet: their input columns (Name, Addresse, City, …,
+# PH NO, Email, Agent Name, Agent Address) with the contact columns filled in —
+# phones as multi-line blocks (number / type / carrier / "Last reported in …"),
+# emails " | "-joined, and "not found" in PH NO when the site has nobody.
+NOT_FOUND_TEXT = "not found"
+_FILLED_STATUSES = {"SUCCESS", "LOW_CONFIDENCE"}
+
+
+def _client_col(header, kind):
+    """Index of the client's PH NO / Email / Agent Name / Agent Address column."""
+    for i, h in enumerate(header):
+        n = re.sub(r"[^a-z]", " ", (h or "").lower()).split()
+        joined = " ".join(n)
+        if kind == "phone" and (n[:1] == ["ph"] or "phone" in joined or "phones" in n):
+            return i
+        if kind == "email" and (any(w in ("email", "emails") for w in n) or "e mail" in joined):
+            return i
+        if kind == "agent_name" and "agent" in n and "name" in n:
+            return i
+        if kind == "agent_address" and "agent" in n and any(w.startswith("addres") for w in n):
+            return i
+    return None
+
+
+def _as_phone_blocks(value: str) -> str:
+    """Results saved before phone blocks existed hold "a | b | c"; show those
+    one number per block too, so the column reads the same everywhere."""
+    value = (value or "").strip()
+    if value and "\n" not in value and "|" in value:
+        from web_crawler.records import format_phone_blocks
+        return format_phone_blocks([p.strip() for p in value.split("|") if p.strip()])
+    return value
+
+
+def build_client_rows(input_rows: list, results: list):
+    """Pure: the client's sheet — every input row, in input order, with the
+    contact columns filled from *results* (dicts keyed by "Input Row #").
+
+    Returns ``(header, rows, statuses)``; *statuses* holds each row's result
+    status ("" when the row has no usable result) for highlighting. Rows the
+    scraper has not reached, or that FAILED, keep what the input already had."""
+    if not input_rows:
+        return [], [], []
+    header = list(input_rows[0])
+    cols = {}
+    for kind, title in (("phone", "PH NO"), ("email", "Email"),
+                        ("agent_name", "Agent Name"), ("agent_address", "Agent Address")):
+        idx = _client_col(header, kind)
+        if idx is None:
+            header.append(title)
+            idx = len(header) - 1
+        cols[kind] = idx
+
+    by_row = {}
+    for rec in results or []:
+        raw = str(rec.get("Input Row #", "")).strip()
+        if raw.isdigit():
+            prev = by_row.get(int(raw))
+            if prev is None or _priority(rec) >= _priority(prev):
+                by_row[int(raw)] = rec
+
+    # Results are keyed by row NUMBER; if the input file was edited since they
+    # were scraped, row 7 may now be a different person. Only fill a row whose
+    # name still matches the name the result was scraped for.
+    name_idx = _find_column(header, "name", avoid="agent", default=0)
+
+    def _norm(s):
+        return " ".join((s or "").lower().split())
+
+    rows, statuses = [], []
+    skipped = 0
+    for row_num, line in enumerate(input_rows[1:], start=2):   # same numbering as read_input_csv
+        out = list(line) + [""] * (len(header) - len(line))
+        rec = by_row.get(row_num)
+        if rec and (rec.get("Target Name") or "").strip() and \
+                _norm(rec.get("Target Name")) != _norm(out[name_idx] if name_idx is not None else ""):
+            skipped += 1
+            rec = None
+        status = (rec.get("Status") or "").strip() if rec else ""
+        if rec and status in _FILLED_STATUSES:
+            out[cols["phone"]] = _as_phone_blocks(rec.get("Phone Numbers", ""))
+            out[cols["email"]] = (rec.get("Emails") or "").strip()
+            out[cols["agent_name"]] = (rec.get("Agent Name") or "").strip()
+            out[cols["agent_address"]] = (rec.get("Agent Address") or "").strip()
+        elif rec and status == "NOT_FOUND":
+            out[cols["phone"]] = NOT_FOUND_TEXT
+            out[cols["email"]] = ""
+            out[cols["agent_name"]] = ""
+            out[cols["agent_address"]] = ""
+        else:
+            status = ""
+        rows.append(out)
+        statuses.append(status)
+    if skipped:
+        logger.warning(f"[XLSX] {skipped} saved result(s) were for a different name than the "
+                       "input row now holds (input.csv changed since?) — left those rows as "
+                       "the input has them. Re-scrape them with --no-resume to refresh.")
+    return header, rows, statuses
+
+
+def _write_client_sheet(ws, header, rows, statuses):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    ws.append(header)
+    for row in rows:
+        ws.append(row)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    ws.freeze_panes = "A2"
+    wide = {_client_col(header, k): w for k, w in
+            (("phone", 46), ("email", 40), ("agent_address", 40), ("agent_name", 22))}
+    top_wrap = Alignment(vertical="top", wrap_text=True)
+    top = Alignment(vertical="top")
+    for i, name in enumerate(header, start=1):
+        letter = get_column_letter(i)
+        if (i - 1) in wide:
+            ws.column_dimensions[letter].width = wide[i - 1]
+        else:
+            longest = max((len(str(r[i - 1]).split("\n")[0]) for r in rows if len(r) >= i),
+                          default=8)
+            ws.column_dimensions[letter].width = min(max(longest + 2, len(name or "") + 2, 8), 30)
+        wrap = (i - 1) in wide
+        for r in range(2, ws.max_row + 1):
+            ws.cell(row=r, column=i).alignment = top_wrap if wrap else top
+    # A LOW_CONFIDENCE match may be the wrong person: tint its contact cells so
+    # it gets a second look (details on the "Run details" sheet).
+    tint = PatternFill("solid", fgColor="FFF2CC")
+    contact_cols = [c for c in wide if c is not None]
+    for r, status in enumerate(statuses, start=2):
+        if status == "LOW_CONFIDENCE":
+            for c in contact_cols:
+                ws.cell(row=r, column=c + 1).fill = tint
+
+
+def export_xlsx(csv_path: str, xlsx_path: str, input_csv: str = None) -> bool:
     """Export results.csv to a professionally formatted results.xlsx.
 
     The CSV remains the crash-safe source of truth; the xlsx is a derived view:
@@ -315,8 +452,31 @@ def export_xlsx(csv_path: str, xlsx_path: str) -> bool:
     col_index = {name: i for i, name in enumerate(header)}
 
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Results"
+    client_written = False
+    if input_csv and os.path.exists(input_csv):
+        try:
+            with open(input_csv, "r", newline="", encoding="utf-8-sig") as f:
+                input_rows = list(csv.reader(f))
+            records = [dict(zip(header, r)) for r in data_rows]
+            c_header, c_rows, c_status = build_client_rows(input_rows, records)
+            if c_header:
+                cs = wb.active
+                cs.title = "Results"
+                _write_client_sheet(cs, c_header, c_rows, c_status)
+                client_written = True
+                filled = sum(1 for s in c_status if s)
+                logger.info(f"[XLSX] 'Results' sheet in the input file's layout: "
+                            f"{len(c_rows)} row(s), {filled} filled from this scrape")
+        except Exception as e:
+            logger.warning(f"[XLSX] Could not build the input-layout sheet ({e}); "
+                           "exporting the detailed table only.")
+            wb = Workbook()
+            client_written = False
+    if client_written:
+        ws = wb.create_sheet("Run details")
+    else:
+        ws = wb.active
+        ws.title = "Results"
     for row in rows:
         ws.append(row)
 

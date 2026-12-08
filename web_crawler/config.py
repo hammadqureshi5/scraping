@@ -165,6 +165,17 @@ class Settings:
     # measured on a datacenter proxy, it passed on the 3rd round, and the old
     # hard-coded cap of 2 quit one round early and threw the clearance away.
     challenge_max_reissues: int = 0
+    # Deliberate, randomised "reading" pauses (seconds) on the results list and
+    # on the profile page. They replaced two accidental 15s dead waits (see
+    # browser_search.wait_for_any) and are sized so a clean row takes ~35s of
+    # work instead of ~50s: a modest step, because TPS rate-limits an IP that
+    # searches too fast (/ratelimited). dwell_scale multiplies both — 0.5 halves
+    # them (~13s/row faster), 1.5 stretches them; 0 removes them entirely.
+    results_dwell_min: float = 12.0
+    results_dwell_max: float = 18.0
+    detail_dwell_min: float = 9.0
+    detail_dwell_max: float = 15.0
+    dwell_scale: float = 1.0
     # Before the first row, confirm the CAPTCHA solver (NopeCHA) is installed and
     # enabled in the launched profile; if not, open its Web Store page and wait
     # (up to solver_setup_timeout seconds) for it to be installed. A fresh
@@ -224,6 +235,11 @@ _ENV_MAP = {
     "challenge_stall_timeout": ("WEB_CRAWLER_CHALLENGE_STALL", int),
     "solver_setup_timeout": ("WEB_CRAWLER_SOLVER_SETUP_TIMEOUT", int),
     "challenge_max_reissues": ("WEB_CRAWLER_CHALLENGE_MAX_REISSUES", int),
+    "results_dwell_min": ("WEB_CRAWLER_RESULTS_DWELL_MIN", float),
+    "results_dwell_max": ("WEB_CRAWLER_RESULTS_DWELL_MAX", float),
+    "detail_dwell_min": ("WEB_CRAWLER_DETAIL_DWELL_MIN", float),
+    "detail_dwell_max": ("WEB_CRAWLER_DETAIL_DWELL_MAX", float),
+    "dwell_scale": ("WEB_CRAWLER_DWELL_SCALE", float),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be
@@ -247,6 +263,7 @@ _CLI_MAP = {
     "captcha_solve_timeout": "captcha_timeout",
     "request_delay_min": "delay_min",
     "request_delay_max": "delay_max",
+    "dwell_scale": "dwell_scale",
 }
 
 _FIELD_NAMES = {f.name for f in fields(Settings)}

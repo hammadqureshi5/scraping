@@ -245,6 +245,34 @@ datacenter IP (`tools/proxy_check.py`), which is why Cloudflare is so persistent
 Never run two scraper processes at once: they share one Chrome (port 9222, one
 profile), and each run's launch kills the other's browser mid-row.
 
+### Per-row speed: dead waits out, deliberate pauses in (2026-12)
+
+The `[TIME]` line now has a per-phase breakdown (`timer.enter(PHASE_…)` marks
+each step of `search_property`; a CAPTCHA wait inside a span is subtracted, so
+`work=` stays honest). It showed a clean row spending ~16s after submit and ~16s
+after "View Details" with the page long since loaded:
+
+- `page.wait_for_selector("a, b", state="visible")` latches onto the **first
+  match in document order**. The first match of the old `DETAIL_READY_SELECTOR`
+  was the JSON-LD `<script>` in `<head>` (never visible) and the first `.card`
+  on a results page is the hidden "Search Neighbors" modal — so both waits ran
+  their full 15s ceiling every row. `wait_for_any` now filters to visible
+  elements first; `wait_for_results` reads the page text ("N records found",
+  "View Details", a no-results message) because result entries are **no longer
+  `.card`s**. Never wait on a comma list with `wait_for_selector` again.
+- The "no clickable link → alternate" path clicked `.card` #1 (that hidden modal)
+  and sat out Playwright's 30s default click timeout; it now clicks the best
+  visible entry with `_CLICK_FALLBACK_WAIT` (5s).
+- In place of the dead time, `linger()` pauses a random `results_dwell_*`
+  (12–18s) on the list and `detail_dwell_*` (9–15s) on the profile, scaled by
+  `--dwell-scale` / `WEB_CRAWLER_DWELL_SCALE`. Deliberately modest (a clean row
+  ~35s of work instead of ~50s): TPS rate-limits an IP that searches fast
+  (`/ratelimited`, "This IP address has been temporarily rate-limited"), and the
+  user tunes downward step by step. `--delay-min/--delay-max` were left alone.
+- A refused profile page (block or `/ratelimited`) is now `IP_BLOCKED` — it used
+  to be read as "no person found" → FAILED → two immediate retries, i.e. more
+  requests against an IP that was already throttled.
+
 ### Cloudflare challenges clear *after* a reload
 
 `wait_for_manual_captcha_solve` returning True is not enough: the challenge passes
@@ -281,6 +309,36 @@ one present) and logs the swap; `pick_profile_dir` is its pure, unit-tested core
 
 Each successful row is appended to `results.csv` immediately (`save_single_result`), so a crash loses nothing. `results.xlsx` is a **derived** formatted export (`export_xlsx`) produced at the end of a run and via `--export-xlsx` — the CSV stays the crash-safe source of truth. On startup, `load_completed_rows()` reads existing `Input Row #` values; **resume is the default** (`Settings.resume=True`), so completed rows are skipped silently. `--no-resume` re-scrapes; `--retry-failed` re-runs `FAILED` rows. If `results.csv`/`results.xlsx` is locked (open in Excel), writers fall back to a timestamped copy.
 
+### Output in the client's own sheet layout (2026-12)
+
+The client keeps one sheet — their input columns with **PH NO** and **Email**
+filled — and fills it by hand otherwise. `export_xlsx(csv, xlsx, input_csv=…)`
+(the CLI passes `settings.input_csv`) makes that the first sheet, "Results":
+every input row in input order (`storage.build_client_rows`), PH NO / Email /
+Agent Name / Agent Address filled for SUCCESS and LOW_CONFIDENCE (LOW_CONFIDENCE
+contact cells tinted for review), `not found` in PH NO for NOT_FOUND, and
+FAILED / unscraped rows left exactly as the input has them. A result is only
+written into a row whose name still matches its `Target Name` — results are
+keyed by row number and the input file gets edited. The old detailed table
+follows as "Run details", then "Summary". Without an input file, the old
+single-table export is unchanged.
+
+PH NO is one block per phone, blank line between — the text TPS shows in a
+profile's "Phone Numbers" section:
+
+    (573) 214-0875
+    LandLine/Services
+    Level 3 Communications LLC
+    Last reported in November of 2026
+
+`records.parse_phone_details` reads it from the profile's visible text (it
+stops at the first line no phone block can hold, so the next section is never
+taken as a carrier), `merge_phone_details` keeps any number JSON-LD found that
+the text missed, and `format_phone_blocks` writes the cell. Verified against
+all 178 of the client's hand-filled cells (760 phones): parse + rebuild
+reproduced every one. `results.csv` stores the same blocks in "Phone Numbers"
+(quoted multi-line); older pipe-joined rows are shown as bare blocks.
+
 ### Extraction strategy
 
 `extract_profile_data()` (extractor.py) tries JSON-LD (`script[type="application/ld+json"]` Person objects) first, then falls back to HTML selectors. When the site changes, JSON-LD parsing is the first place to look; selector constants for page-readiness live at the top of `browser_search.py` (`FORM_READY_SELECTOR`, `RESULTS_READY_SELECTOR`, `DETAIL_READY_SELECTOR`).
@@ -289,5 +347,5 @@ Each successful row is appended to `results.csv` immediately (`save_single_resul
 
 - `results.csv`, `results.xlsx`, `scraper.log`, and `.vpn_baseline` contain PII / your real IP and are gitignored — never commit them or weaken those ignore rules.
 - Result matching against the target name uses `records.score_name_match` (blended `difflib` similarity + word-overlap), called in `search_property()` Step 9.
-- Waits are selector-based (`wait_for_any`), not fixed sleeps — keep it that way when adding steps.
+- Waits are selector-based (`wait_for_any`), not fixed sleeps — keep it that way when adding steps. The only intentional sleeps are `linger()` (tunable reading pauses), the inter-row delay, and CAPTCHA polling.
 - Every pure function has unit tests; when adding logic, prefer extracting a pure helper (like `score_name_match` / `evaluate_vpn`) so it can be tested without a browser or network.

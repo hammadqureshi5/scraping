@@ -138,6 +138,10 @@ def parse_args(argv=None):
                         "go faster; too low risks the site's own rate limiter.")
     p.add_argument("--delay-max", type=float,
                    help="Maximum seconds to pause between rows (default 7.0)")
+    p.add_argument("--dwell-scale", type=float,
+                   help="Multiply the 'reading' pauses on the results and profile pages "
+                        "(default 1.0 = 12-18s and 9-15s). 0.5 = about 13s faster per row; "
+                        "raise it again if the site starts rate-limiting.")
     p.add_argument("--captcha-timeout", type=int,
                    help="Seconds to wait for a CAPTCHA solve. 0 = wait indefinitely "
                         "(the default for --source tps, which pauses rather than skip a row)")
@@ -757,7 +761,9 @@ def _export(settings):
 
     xlsx_path = settings.output_csv.replace(".csv", ".xlsx")
     try:
-        export_xlsx(settings.output_csv, xlsx_path)
+        # The input CSV gives the "Results" sheet the client's own layout
+        # (PH NO / Email filled in); the detailed table follows as "Run details".
+        export_xlsx(settings.output_csv, xlsx_path, input_csv=settings.input_csv)
     except PermissionError:
         logger.error(f"[XLSX] Could not write {xlsx_path} — it is open in Excel. "
                      "Close it and re-run with --export-xlsx.")

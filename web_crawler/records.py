@@ -57,6 +57,116 @@ def _is_site_email(email: str) -> bool:
     return "truepeoplesearch.com" in email.lower()
 
 
+# ── Phone blocks, in the format the client fills by hand ─────
+# One block per phone, blank line between blocks — exactly the text TPS shows
+# in a profile's "Phone Numbers" section (and what the client's sheet holds):
+#
+#     (573) 214-0875
+#     LandLine/Services
+#     Level 3 Communications LLC
+#     Last reported in November of 2026
+#
+# Measured on the client's 760 hand-copied phones: 674 have all four lines; the
+# rest are cut short (no "Last reported", sometimes no carrier).
+# (A stray leading quote is tolerated: one hand-pasted cell started with `"`.)
+_PHONE_LINE_RE = re.compile(r"^[\"'\s]*\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})\b(.*)$")
+PHONE_TYPES = ("landline/services", "landline", "wireless", "voip", "pager", "mobile")
+# Lines that mean the phone section is over (next section's heading, etc.).
+_SECTION_END_PREFIXES = (
+    "email", "current address", "previous address", "past address", "address",
+    "possible relatives", "relatives", "possible associates", "associates",
+    "other observed names", "also seen as", "aka", "background report",
+    "view all", "view full", "neighbors", "related to", "used to live",
+)
+
+
+def _digits(number: str) -> str:
+    d = re.sub(r"\D", "", number or "")
+    return d[-10:]
+
+
+def parse_phone_details(text: str) -> list:
+    """Pure: parse a profile page's visible text into phone entries.
+
+    Returns ``[{"number", "type", "carrier", "last_reported"}, ...]`` in page
+    order, de-duplicated by number. Starts after the "Phone Numbers" heading when
+    there is one (otherwise at the first phone line) and stops at the first line
+    that cannot belong to a phone block, so the next section's text is never
+    swallowed as a carrier."""
+    lines = [ln.strip() for ln in (text or "").replace("\r\n", "\n").split("\n")]
+    start = 0
+    for i, ln in enumerate(lines):
+        if ln.lower() in ("phone numbers", "phone number", "phones"):
+            start = i + 1
+            break
+
+    entries, seen, cur = [], set(), None
+    done = False   # current block already has its "Last reported" line
+    for ln in lines[start:]:
+        if not ln:
+            continue
+        low = ln.lower()
+        m = _PHONE_LINE_RE.match(ln)
+        if m:
+            number = f"({m.group(1)}) {m.group(2)}-{m.group(3)}"
+            rest = m.group(4).strip(" -•|\t")
+            cur = {"number": number, "type": "", "carrier": "", "last_reported": ""}
+            done = False
+            if rest and rest.lower() in PHONE_TYPES:
+                cur["type"] = rest
+            if _digits(number) not in seen:
+                seen.add(_digits(number))
+                entries.append(cur)
+            continue
+        if cur is None:
+            continue            # anything before the first phone line
+        if low.startswith("last reported"):
+            if not cur["last_reported"]:
+                cur["last_reported"] = ln
+            done = True
+            continue
+        if done or low.startswith(_SECTION_END_PREFIXES):
+            break
+        if low in PHONE_TYPES and not cur["type"]:
+            cur["type"] = ln
+            continue
+        if low.startswith(("primary", "possible primary", "current")) and len(ln) < 30:
+            continue
+        if cur["type"] and not cur["carrier"] and "@" not in ln and len(ln) <= 120:
+            cur["carrier"] = ln
+            continue
+        break   # a line no phone block can contain: the section is over
+    return entries
+
+
+def format_phone_blocks(entries) -> str:
+    """Pure: entries → the client's cell text (blocks split by a blank line)."""
+    blocks = []
+    for e in entries or []:
+        if isinstance(e, str):
+            e = {"number": e}
+        lines = [e.get(k, "") for k in ("number", "type", "carrier", "last_reported")]
+        lines = [ln for ln in lines if ln]
+        if lines:
+            blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def merge_phone_details(numbers, details) -> list:
+    """Pure: combine the numbers found by the extractor (JSON-LD / links) with
+    the parsed detail blocks. Page order of *details* wins; any number the
+    extractor found that the text parse missed is kept as a bare block, so no
+    phone is ever lost to a parsing gap."""
+    merged = list(details or [])
+    have = {_digits(e.get("number", "")) for e in merged}
+    for n in numbers or []:
+        n = (n or "").strip()
+        if n and _digits(n) not in have:
+            merged.append({"number": n})
+            have.add(_digits(n))
+    return merged
+
+
 def _is_valid_record(result: dict) -> bool:
     """A record is only worth saving if we identified a person: a name or at
     least one phone number. A record with neither (e.g. just the site's footer
