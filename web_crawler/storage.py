@@ -317,10 +317,19 @@ def _client_col(header, kind):
 def _as_phone_blocks(value: str) -> str:
     """Results saved before phone blocks existed hold "a | b | c"; show those
     one number per block too, so the column reads the same everywhere."""
+    from web_crawler.records import format_phone_blocks, parse_phone_details
+
     value = (value or "").strip()
     if value and "\n" not in value and "|" in value:
-        from web_crawler.records import format_phone_blocks
         return format_phone_blocks([p.strip() for p in value.split("|") if p.strip()])
+    if "\n" in value:
+        # Re-write saved blocks in the client's wording ("LandLine/Services",
+        # "Last reported in July of 2021", number/type/carrier/date order) —
+        # rows saved before that normalisation existed read the same as new ones.
+        # Parse + rebuild reproduces the client's own cells exactly.
+        entries = parse_phone_details(value)
+        if entries:
+            return format_phone_blocks(entries)
     return value
 
 
@@ -397,8 +406,11 @@ def _write_client_sheet(ws, header, rows, statuses):
     ws.append(header)
     for row in rows:
         ws.append(row)
+    # Bold on cyan, like the client's own sheet.
+    header_fill = PatternFill("solid", fgColor="00FFFF")
     for cell in ws[1]:
         cell.font = Font(bold=True)
+        cell.fill = header_fill
     ws.freeze_panes = "A2"
     wide = {_client_col(header, k): w for k, w in
             (("phone", 46), ("email", 40), ("agent_address", 40), ("agent_name", 22))}

@@ -245,6 +245,22 @@ datacenter IP (`tools/proxy_check.py`), which is why Cloudflare is so persistent
 Never run two scraper processes at once: they share one Chrome (port 9222, one
 profile), and each run's launch kills the other's browser mid-row.
 
+**TPS's rate limit can follow the browser, not just the IP.** Measured in the
+23:12–23:17 run on 2026-12-08: on every proxy the operator solved the
+homepage CAPTCHA, the search was submitted, and TPS answered `/ratelimited`
+within a second — including proxies idle for five hours. TPS sets a 24-hour
+httpOnly `_bfp` cookie (alongside its year-long `bfjs` browser ID) around when
+throttling starts, and it travels with the profile to every proxy. So after
+`rate_limit_stop_after` (default 2) proxies in a row refused by the *site's*
+rate limit (`blocked_because_rate_limited`, as opposed to a Cloudflare block),
+the run stops with `cli.rate_limit_guidance` — naming when `_bfp` expires and
+advising a slower restart — instead of costing the operator one CAPTCHA per
+proxy. We deliberately respect the limit (stop and wait) rather than clearing
+the site's cookies to dodge it. `next_proxy` also compared raw list lines
+against the bare `host:port` of the current proxy, so it went back to proxies
+it had just tried (one IP five times in one row); it now compares by
+`host:port`, and a host listed twice counts once.
+
 ### Per-row speed: dead waits out, deliberate pauses in (2026-12)
 
 The `[TIME]` line now has a per-phase breakdown (`timer.enter(PHASE_…)` marks
@@ -349,8 +365,16 @@ short carrier name (markup: `a.link-to-more[data-link-to-more=phone]`,
 `span.smaller` type, `span.dt-sb` lines). The parser accepts both orders (a
 block ends at the next number, the section at a heading such as "Full
 Background Report" / "Email Addresses"), and `normalize_last_reported` rewrites
-"Last reported Jul 2021" as "Last reported in July of 2021". Type and carrier
-are kept as the site words them ("Landline", "AT&T").
+"Last reported Jul 2021" as "Last reported in July of 2021", and
+`normalize_phone_type` writes the type in the client's wording ("Landline" →
+"LandLine/Services"). The carrier stays as the site shows it ("AT&T"): the live
+profile no longer carries the legal carrier name the client's older rows have
+("New Cingular Wireless PCS LLC - GA"), and a brand maps to several regional
+legal entities, so it cannot be converted. When the sheet is written, saved
+blocks are re-parsed and rebuilt (`_as_phone_blocks`), so older rows read the
+same as new ones. The "Results" header is bold on cyan, like the client's sheet;
+Agent Name / Agent Address are filled on purpose (the client chose that, to
+spot wrong-person matches).
 
 `records.parse_phone_details` reads it from the profile's visible text (it
 stops at the first line no phone block can hold, so the next section is never

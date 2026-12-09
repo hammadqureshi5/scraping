@@ -24,7 +24,9 @@ from dataclasses import replace
 from playwright.async_api import async_playwright
 
 from web_crawler import chrome, vpn
-from web_crawler.browser_search import is_blocked, log_public_ip as tps_log_public_ip
+from web_crawler.browser_search import (
+    blocked_because_rate_limited, is_blocked, log_public_ip as tps_log_public_ip,
+)
 from web_crawler.challenge import block_guidance
 from web_crawler.config import load_settings, parse_proxy, read_proxy_file
 from web_crawler.proxy_auth import start_proxy_relay
@@ -290,12 +292,62 @@ def next_proxy(candidates, tried, current=""):
     the rotation list in order, skipping anything already tried (and the proxy in
     use), so a run can recover instead of failing every remaining row.
     """
-    used = {p for p in tried if p}
+    # Compare by host:port, not by the raw line: the current proxy is held as a
+    # bare "host:port" while list entries carry credentials ("user:pass@host:port"
+    # or "host:port:user:pass"), so the old string test never matched — the run
+    # went back to proxies it had just tried (38.154.185.97 five times in one row,
+    # each costing the operator another CAPTCHA). A proxy listed twice counts once.
+    def key(p):
+        return parse_proxy(p)[0] if p else ""
+
+    used = {key(p) for p in tried if p}
     if current:
-        used.add(current)
+        used.add(key(current))
     for candidate in candidates or []:
-        if candidate and candidate not in used:
+        if candidate and key(candidate) not in used:
             return candidate
+    return None
+
+
+def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0) -> str:
+    """Pure: what to tell the operator when TPS's rate limit follows the browser
+    from proxy to proxy.
+
+    Measured 2026-12-08: proxies idle for five hours were refused on their very
+    first search, right after the operator had solved the CAPTCHA — so the limit
+    is on this browser, not only the IP. TPS sets an httpOnly, 24-hour `_bfp`
+    cookie when it starts throttling; *expires_at* is its expiry (epoch seconds)
+    when known. Switching IPs cannot help and every switch costs a CAPTCHA, so
+    the honest advice is to stop and come back later — slower."""
+    import time as _time
+
+    where = (f" — it followed this browser across {proxies_tried} proxies"
+             if proxies_tried > 1 else "")
+    msg = (f"TruePeopleSearch is rate-limiting this browser, not just the IP{where}. "
+           "Switching proxies won't help and every switch costs a CAPTCHA, so the run "
+           "stops here (progress is saved).")
+    if expires_at:
+        now = _time.time() if now is None else now
+        left = max(0, int(expires_at - now))
+        when = _time.strftime("%H:%M on %b %d", _time.localtime(expires_at))
+        msg += (f" Its 24-hour marker expires at {when} (in {left // 3600}h "
+                f"{(left % 3600) // 60:02d}m) — the restriction most likely lifts then.")
+    else:
+        msg += " Wait a few hours before trying again."
+    msg += (" When you resume, go slower: one run at a time, smaller batches, and "
+            "longer pauses (e.g. --dwell-scale 1.3 --delay-min 10 --delay-max 20).")
+    return msg
+
+
+async def _browser_flag_expiry(context):
+    """Expiry (epoch seconds) of TPS's `_bfp` throttle cookie, or None."""
+    try:
+        for c in await context.cookies():
+            if c.get("name") == "_bfp" and "truepeoplesearch" in (c.get("domain") or ""):
+                exp = c.get("expires")
+                return exp if exp and exp > 0 else None
+    except Exception:
+        pass
     return None
 
 
@@ -548,6 +600,8 @@ async def _run(settings, control=None):
 
         stopped_early = False
         blocked_abort = False   # set when every proxy is blocked; ends the run cleanly
+        rate_limit_abort = False        # ...because TPS's rate limit follows the browser
+        consecutive_rate_limits = 0     # proxies in a row refused by TPS's rate limit
         for idx, row in enumerate(rows, 1):
             # Honor GUI pause/stop at the (crash-safe) row boundary.
             if control is not None:
@@ -589,20 +643,43 @@ async def _run(settings, control=None):
                             "fresh": attempt > 1}
                            if settings.source == "tps" else {}))
 
+                    if data != "IP_BLOCKED":
+                        consecutive_rate_limits = 0
                     if data == "IP_BLOCKED":
+                        # TPS's own rate limit (not a Cloudflare block)? If it
+                        # follows us to the next proxy too, it is on the browser:
+                        # stop instead of making the operator solve a CAPTCHA per
+                        # proxy for searches that will be refused anyway.
+                        rate_limited = (settings.source == "tps"
+                                        and await blocked_because_rate_limited(page))
+                        consecutive_rate_limits = consecutive_rate_limits + 1 if rate_limited else 0
+                        if rate_limited and consecutive_rate_limits >= settings.rate_limit_stop_after:
+                            guidance = rate_limit_guidance(await _browser_flag_expiry(context),
+                                                           proxies_tried=consecutive_rate_limits)
+                            logger.error(f"[ROW {idx}] {guidance}")
+                            if settings.notify_on_captcha:
+                                from web_crawler import notify
+                                notify.toast("Run stopped: TruePeopleSearch rate limit",
+                                             "Switching proxies won't help. See the log for "
+                                             "when to try again.")
+                            rate_limit_abort = True
+                            blocked_abort = True
+                            break
                         # Cloudflare is refusing this exit IP outright (403 block
-                        # page, no solvable widget). Retrying from the same IP is
-                        # pointless and prolongs the block — switch IP instead.
+                        # page, no solvable widget) or TPS throttled it. Retrying
+                        # from the same IP is pointless and prolongs it — switch IP.
                         candidate = next_proxy(proxy_candidates, tried_proxies,
                                                settings.proxy_server)
                         if candidate is None:
                             logger.error(f"[ROW {idx}] IP is blocked and no untried proxy is "
                                          f"left — stopping the run so progress is kept.")
-                            logger.error(f"[ROW {idx}] {block_guidance(settings.source, settings.proxy_server)}")
+                            logger.error(f"[ROW {idx}] {block_guidance(settings.source, settings.proxy_server, rate_limited)}")
+                            rate_limit_abort = rate_limited
                             blocked_abort = True
                             break
-                        logger.warning(f"[ROW {idx}] IP blocked by Cloudflare — rotating to the "
-                                       f"next proxy and relaunching Chrome.")
+                        logger.warning(f"[ROW {idx}] This IP was refused "
+                                       f"({'TPS rate limit' if rate_limited else 'Cloudflare block'}) "
+                                       f"— rotating to the next proxy and relaunching Chrome.")
                         tried_proxies.append(candidate)
                         server, user, password = parse_proxy(candidate)
                         settings = replace(settings, proxy_server=server,
@@ -690,9 +767,14 @@ async def _run(settings, control=None):
 
             if blocked_abort:
                 stopped_early = True
-                logger.error(f"[STOP] Run stopped at row {idx} — Cloudflare is blocking every "
-                             f"available IP. Progress up to here is saved; re-run with a "
-                             f"working proxy/VPN to continue (resume skips finished rows).")
+                if rate_limit_abort:
+                    logger.error(f"[STOP] Run stopped at row {idx} — TruePeopleSearch's rate "
+                                 f"limit is on this browser (see above for when it should "
+                                 f"lift). Progress up to here is saved; resume skips finished rows.")
+                else:
+                    logger.error(f"[STOP] Run stopped at row {idx} — Cloudflare is blocking every "
+                                 f"available IP. Progress up to here is saved; re-run with a "
+                                 f"working proxy/VPN to continue (resume skips finished rows).")
                 break
 
             if no_results:

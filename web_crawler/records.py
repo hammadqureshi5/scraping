@@ -86,6 +86,25 @@ _LAST_REPORTED_RE = re.compile(
     r"^last\s+reported\s+(?:in\s+)?([a-z]+)\.?\s+(?:of\s+)?(\d{4})\s*$", re.IGNORECASE)
 
 
+# The client's sheet words line types the way TPS used to; the live site
+# (Dec 2026) says "Landline" where the sheet says "LandLine/Services".
+_PHONE_TYPE_WORDING = {
+    "landline": "LandLine/Services",
+    "landline/services": "LandLine/Services",
+    "wireless": "Wireless",
+    "mobile": "Wireless",
+    "voip": "Voip",
+    "pager": "Pager",
+}
+
+
+def normalize_phone_type(value: str) -> str:
+    """Pure: a line type in the client's wording ("Landline" → "LandLine/Services").
+    Unknown types are kept as the site words them."""
+    v = (value or "").strip()
+    return _PHONE_TYPE_WORDING.get(v.lower(), v)
+
+
 def normalize_last_reported(line: str) -> str:
     """Pure: "Last reported Nov 2026" (the live site, Dec 2026) → "Last reported
     in November of 2026" (the client's sheet). Anything unrecognised is kept."""
@@ -136,7 +155,7 @@ def parse_phone_details(text: str) -> list:
             rest = m.group(4).strip(" -•|\t")
             cur = {"number": number, "type": "", "carrier": "", "last_reported": ""}
             if rest and rest.lower() in PHONE_TYPES:
-                cur["type"] = rest
+                cur["type"] = normalize_phone_type(rest)
             if _digits(number) not in seen:
                 seen.add(_digits(number))
                 entries.append(cur)
@@ -151,7 +170,7 @@ def parse_phone_details(text: str) -> list:
             cur["last_reported"] = normalize_last_reported(ln)
             continue
         if low in PHONE_TYPES and not cur["type"]:
-            cur["type"] = ln
+            cur["type"] = normalize_phone_type(ln)
             continue
         if low.startswith(("primary", "possible primary", "current")) and len(ln) < 30:
             continue

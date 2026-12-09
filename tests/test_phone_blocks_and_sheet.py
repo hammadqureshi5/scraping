@@ -137,7 +137,7 @@ def test_live_layout_parses_every_phone():
 def test_live_layout_written_in_the_client_format():
     assert format_phone_blocks(parse_phone_details(LIVE_TEXT)) == (
         "(817) 555-0168\nWireless\nAT&T\nLast reported in November of 2026\n\n"
-        "(817) 555-0156\nLandline\nAT&T\nLast reported in July of 2021\n\n"
+        "(817) 555-0156\nLandLine/Services\nAT&T\nLast reported in July of 2021\n\n"
         "(586) 555-0185\nWireless\nT-Mobile\nLast reported in March of 2026")
 
 
@@ -159,6 +159,28 @@ def test_summary_number_above_the_section_is_not_counted_twice():
 def test_normalize_last_reported(raw, expected):
     from web_crawler.records import normalize_last_reported
     assert normalize_last_reported(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Landline", "LandLine/Services"),       # live site -> client's sheet
+    ("LandLine/Services", "LandLine/Services"),
+    ("wireless", "Wireless"),
+    ("VoIP", "Voip"),
+    ("Pager", "Pager"),
+    ("Satellite", "Satellite"),              # unknown: kept as the site words it
+])
+def test_phone_type_in_the_client_wording(raw, expected):
+    from web_crawler.records import normalize_phone_type
+    assert normalize_phone_type(raw) == expected
+
+
+def test_saved_live_style_blocks_are_rewritten_for_the_sheet():
+    # A row saved before the wording/date normalisation existed.
+    old = "(817) 555-0156\nLandline\nLast reported Jul 2021\nAT&T\n\n(214) 555-0101"
+    _, rows, _ = build_client_rows(INPUT, [{"Input Row #": "2", "Status": "SUCCESS",
+                                            "Phone Numbers": old}])
+    assert rows[0][9] == ("(817) 555-0156\nLandLine/Services\nAT&T\n"
+                          "Last reported in July of 2021\n\n(214) 555-0101")
 
 
 # ── format / merge ──────────────────────────────────────────
@@ -298,4 +320,6 @@ def test_export_puts_the_client_sheet_first(tmp_path):
     assert ws.cell(row=2, column=10).value == BLOCKS
     assert ws.cell(row=2, column=10).alignment.wrap_text is True
     assert ws.cell(row=3, column=10).value == "not found"
+    assert ws.cell(row=1, column=10).fill.fgColor.rgb.endswith("00FFFF")   # cyan header
+    assert ws.cell(row=1, column=10).font.bold is True
     assert [c.value for c in wb["Run details"][1]] == OUTPUT_FIELDNAMES

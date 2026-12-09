@@ -182,6 +182,10 @@ class Settings:
     # longer. Falls back to the homepage whenever that page isn't usable, and
     # retries always start from the homepage. --no-page-reuse turns it off.
     reuse_search_page: bool = True
+    # Stop the run when TPS's rate limit refuses this many proxies in a row: it
+    # is then following the browser, not the IP, and each further switch only
+    # costs the operator another CAPTCHA. 1 = stop at the first rate limit.
+    rate_limit_stop_after: int = 2
     # Before the first row, confirm the CAPTCHA solver (NopeCHA) is installed and
     # enabled in the launched profile; if not, open its Web Store page and wait
     # (up to solver_setup_timeout seconds) for it to be installed. A fresh
@@ -247,6 +251,7 @@ _ENV_MAP = {
     "detail_dwell_max": ("WEB_CRAWLER_DETAIL_DWELL_MAX", float),
     "dwell_scale": ("WEB_CRAWLER_DWELL_SCALE", float),
     "reuse_search_page": ("WEB_CRAWLER_REUSE_SEARCH_PAGE", lambda v: _parse_bool(v)),
+    "rate_limit_stop_after": ("WEB_CRAWLER_RATE_LIMIT_STOP_AFTER", int),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be
