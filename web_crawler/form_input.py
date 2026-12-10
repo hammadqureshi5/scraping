@@ -197,6 +197,62 @@ def cyber_url_carries_query(url: str, street: str, city: str, state: str) -> boo
     return bool(want) and path.startswith(want)
 
 
+# ── fastpeoplesearch.com ────────────────────────────────────
+# Its address form (GET /search?address1=…&address2=…) redirects to
+# /address/<street-slug>_<city-slug>-<state-slug>, e.g. typing "3401 Oak Hill
+# Drive" + "Granbury, TX" lands on /address/3401-oak-hill-drive_granbury-tx
+# (verified live 2026-12-09). The slug keeps the street as typed.
+FPS_ADDRESS_PREFIX = "/address/"
+
+
+def fps_slug(text: str) -> str:
+    """Pure: FastPeopleSearch-style slug — lowercase, runs of anything that is
+    not a letter or digit become a single hyphen."""
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+
+
+def fps_address_url(street: str, city: str, state: str,
+                    base: str = "https://www.fastpeoplesearch.com") -> str:
+    """The address-results URL, for the direct-navigation fallback."""
+    loc = "-".join(p for p in (fps_slug(city), fps_slug(state)) if p)
+    return f"{base}{FPS_ADDRESS_PREFIX}{fps_slug(street)}_{loc}"
+
+
+# Street words the site may shorten or reorder in its URL. Compared in this
+# short form on both sides.
+_STREET_WORDS = {
+    "street": "st", "drive": "dr", "road": "rd", "avenue": "ave", "av": "ave",
+    "lane": "ln", "court": "ct", "boulevard": "blvd", "circle": "cir",
+    "parkway": "pkwy", "place": "pl", "highway": "hwy", "terrace": "ter",
+    "trail": "trl", "square": "sq", "north": "n", "south": "s", "east": "e",
+    "west": "w", "northeast": "ne", "northwest": "nw", "southeast": "se",
+    "southwest": "sw", "apartment": "apt", "suite": "ste",
+}
+
+
+def _street_tokens(text: str) -> set:
+    return {_STREET_WORDS.get(t, t) for t in fps_slug(text).split("-") if t}
+
+
+def fps_url_carries_query(url: str, street: str, city: str, state: str) -> bool:
+    """True when *url* is the FastPeopleSearch results page for our address.
+
+    The street is compared as a set of words (after shortening "Drive" → "dr"
+    etc.), not as a prefix: the site rewrites some addresses — "810552 PO Box"
+    comes back as /address/po-box-810552_dallas-texas (measured 2026-12-09), and
+    a prefix test turned that correct results page into an INPUT_ERROR. The
+    city must start the part after "_"; the state is not compared (the site may
+    turn "Texas" into "tx")."""
+    path = unquote(urlsplit(url or "").path).lower()
+    if not path.startswith(FPS_ADDRESS_PREFIX):
+        return False
+    rest = path[len(FPS_ADDRESS_PREFIX):]
+    street_part, _, loc_part = rest.partition("_")
+    want, got = _street_tokens(street), _street_tokens(street_part)
+    want_city = fps_slug(city)
+    return bool(want) and want <= got and (not want_city or loc_part.startswith(want_city))
+
+
 def strip_unit_designator(street: str) -> str:
     """Drop a trailing unit/suite/apartment designator from *street*.
 

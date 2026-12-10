@@ -174,6 +174,11 @@ def parse_phone_details(text: str) -> list:
             continue
         if low.startswith(("primary", "possible primary", "current")) and len(ln) < 30:
             continue
+        # FastPeopleSearch adds "First Reported Nov 2022" under each date; the
+        # client's sheet keeps only the last-reported date, and taking it as the
+        # carrier would drop the real carrier line that follows.
+        if low.startswith("first reported"):
+            continue
         if (cur["type"] or cur["last_reported"]) and not cur["carrier"] \
                 and "@" not in ln and len(ln) <= 120:
             cur["carrier"] = ln

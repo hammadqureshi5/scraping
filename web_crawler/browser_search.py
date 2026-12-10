@@ -14,7 +14,7 @@ import logging
 
 from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
-    has_solvable_widget, is_rate_limited, is_site_check, is_soft_block,
+    has_solvable_widget, is_proxy_error, is_rate_limited, is_site_check, is_soft_block,
 )
 from web_crawler import notify
 from web_crawler.extractor import extract_profile_data
@@ -334,7 +334,7 @@ async def is_blocked_or_soft_blocked(page) -> bool:
 
 
 async def wait_until_captcha_solved(page, settings, row_label: str = "",
-                                    timer=None) -> bool:
+                                    timer=None, source: str = "truepeoplesearch") -> bool:
     """Hold the run until the CAPTCHA is actually solved — notifying the operator.
 
     This is the truepeoplesearch policy: a CAPTCHA is not a reason to give up on
@@ -357,7 +357,7 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
 
     site_check = is_site_check(url=getattr(page, "url", "") or "")
     await notify.captcha_detected(
-        page, row_label, "truepeoplesearch",
+        page, row_label, source,
         hint=("TruePeopleSearch's own check: tap the shapes it asks for "
               "(step 2 is a picture puzzle NopeCHA cannot solve)." if site_check else ""))
     if unlimited:
@@ -430,7 +430,8 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
         await asyncio.sleep(_CAPTCHA_POLL)
 
 
-async def wait_for_solve(page, settings, row_label: str = "", timer=None) -> bool:
+async def wait_for_solve(page, settings, row_label: str = "", timer=None,
+                         source: str = "truepeoplesearch") -> bool:
     """Wait for whatever check is on screen, using the run's CAPTCHA policy.
 
     With ``captcha_block_until_solved`` (the TPS default) that is the notifying,
@@ -438,7 +439,7 @@ async def wait_for_solve(page, settings, row_label: str = "", timer=None) -> boo
     so every place a check can appear — homepage, after submit, the direct-URL
     fallback, in front of a profile page — behaves the same."""
     if getattr(settings, "captcha_block_until_solved", False):
-        return await wait_until_captcha_solved(page, settings, row_label, timer)
+        return await wait_until_captcha_solved(page, settings, row_label, timer, source)
     return await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
 
 
@@ -705,7 +706,8 @@ async def search_property(page, target_name, address, city, state, settings,
             logger.debug("[SEARCH] Search form not visible yet (possible challenge page)")
     except Exception as e:
         logger.error(f"[SEARCH] Failed to load homepage: {e}")
-        return None
+        # A broken proxy fails every row the same way: switch proxy instead.
+        return "PROXY_FAILED" if is_proxy_error(str(e)) else None
 
     # Step 1b: A Cloudflare *block* is not a CAPTCHA. Report it immediately —
     # retrying or waiting only lengthens the block (see challenge.py).

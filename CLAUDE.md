@@ -39,6 +39,7 @@ install) or the `tps-scraper` entry point (after `pip install .`).
 - `chrome.py` — Chrome discovery (`find_chrome_executable`, `default_user_data_dir`) + the kill/launch/CDP-ready lifecycle.
 - `vpn.py` — VPN gate (public IP, baseline file, the pure `evaluate_vpn`, and the interactive `ensure_vpn`).
 - `browser_search.py` — the async TPS search flow (`search_property`) and page-state detectors (`is_cloudflare_challenge`, `is_no_results_page`, `is_blocked`, `wait_for_*`).
+- `fps_search.py` / `fps_extractor.py` — the same two roles for fastpeoplesearch.com (`--source fps`); see "FastPeopleSearch" below. Its profile pages carry the full legal carrier names the client's sheet uses, so it is the best source for that format.
 - `cyber_search.py` / `cyber_extractor.py` — the same two roles for cyberbackgroundchecks.com (`--source cyber`). The flows are deliberately parallel, but the selectors and submit semantics are entirely different — see "Filling the search form" below.
 - `form_input.py` — pure helpers for search input: `city_state_query`, `check_fields_landed`, `address_fields_landed`, and the per-site URL builders/verifiers (`tps_address_url`, `tps_url_carries_query`, `cyber_address_path`, `cyber_url_carries_query`).
 - `form_fill.py` — the async fill primitives shared by both flows (`first_visible`, `fill_input`, `click_button`, `read_values`, `site_error_message`).
@@ -111,6 +112,55 @@ URL *path* unescaped, so "624 W University Drive #260" makes everything after th
 percent-encodes it (so our own navigation isn't a no-op same-document jump), and
 after a genuine "no results" the flow retries at building level via
 `strip_unit_designator`, logging that it did so.
+
+**Cyber, Dec 2026:** the Address panel now has ONE box,
+`#SearchCriteriaViewModel_AddressLine1` ("Street Address, City & State"); the
+separate location box is gone, which made every row an INPUT_ERROR ("city box
+found: False"). `fill_address_form` types `single_address_query()` —
+"3401 Oak Hill Drive, Granbury, Texas", what the site's own autocomplete writes —
+and still handles the two-box layout if it returns. Submitting lands on
+`/address/3401-oak-hill-drive/granbury/texas` (verified live), but Cloudflare
+blocks that results URL on most datacenter IPs: a block after submit (or on the
+direct-URL fallback) is now `IP_BLOCKED` → rotate, instead of a "CAPTCHA" wait
+and three retries on the same IP.
+
+### Broken proxies rotate, they don't fail rows
+
+`challenge.is_proxy_error` recognises Chrome's proxy errors
+(`ERR_INVALID_AUTH_CREDENTIALS`, `ERR_TUNNEL_CONNECTION_FAILED`,
+`ERR_PROXY_CONNECTION_FAILED`, …). All three flows return `"PROXY_FAILED"` for
+them and `cli` rotates exactly as for a block (not counted as a rate limit).
+Measured 2026-12-09: one `proxies.txt` entry (191.96.254.138:6185) answered 407 to
+its credentials, and the run marked 92 rows FAILED in a row instead of moving on.
+`tools/proxy_check.py` finds such entries without touching a target site.
+
+### FastPeopleSearch (`--source fps`)
+
+Verified live 2026-12-09 (`tools/dump_search_form.py --source fps` + live
+searches). Reuses the TPS machinery (`wait_for_solve` CAPTCHA pause +
+notification, `is_hard_block`, `wait_for_any`/`wait_for_results`, `linger`,
+phase timer); `cli.PAUSING_SOURCES = ("tps", "fps")` gives it the TPS
+pause-on-CAPTCHA policy and the rate-limit stop.
+
+- **Search**: homepage → `a#search-nav-link-address` (Bootstrap tab) →
+  `form#form-search-address` with `#search-address-1` (street) and
+  `#search-address-2` (city & state) → its submit button. The site redirects to
+  `/address/<street>_<city>-<state>` (`form_input.fps_address_url` builds it for
+  the direct fallback). It may detour through **its own check,
+  `/bot-check?redirect=…`** — in `SITE_CHECK_URL_MARKERS`, so it is a CHALLENGE.
+- **URL proof**: `fps_url_carries_query` compares the street as a *word set*
+  (with "Drive"→"dr" etc.), because the site rewrites some addresses —
+  "810552 PO Box" came back as `/address/po-box-810552_dallas-texas`, and a
+  prefix test made that correct page an INPUT_ERROR.
+- **Results**: "33 FREE public property records found…" (h2); person cards are
+  `div.card` with `span.larger` (name), `span.grey` (age • city) and
+  `a.link-to-details` ("VIEW FREE DETAILS").
+- **Profile** (`fps_extractor.fps_person_record`, pure): `Person` JSON-LD has
+  `name`, `telephone[]` and `homeLocation.address` but no email; emails come from
+  the "Email Addresses" text section (`parse_email_section`). The phone section is
+  already the client's format with full legal carriers ("New Cingular Wireless
+  PCS LLC - GA"), plus a "First Reported" line per phone that
+  `parse_phone_details` skips (it used to be taken as the carrier).
 
 ### Cyber results & detail pages
 

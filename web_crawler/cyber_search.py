@@ -12,7 +12,7 @@ import logging
 
 from web_crawler.challenge import (
     BLOCKED, CHALLENGE, OK, UNKNOWN, block_guidance, classify_page,
-    has_solvable_widget, is_rate_limited, is_soft_block,
+    has_solvable_widget, is_proxy_error, is_rate_limited, is_soft_block,
 )
 from web_crawler.cyber_extractor import extract_profile_data, strip_age
 from web_crawler.form_fill import (
@@ -66,8 +66,13 @@ CARD_NAME_SELECTOR = '.card-header h2, h2.mb-0, h2'
 CARD_DETAIL_LINK_SELECTOR = 'a.btn-primary[href*="/detail/"]'
 TOTAL_RESULTS_SELECTOR = 'h1.total-records-label'
 
-# The Address panel and its two inputs. AddressLine2 has NO name attribute —
-# the site's JS reads it by id — so id is the only reliable handle.
+# The Address panel. Since Dec 2026 it has ONE input, #SearchCriteriaViewModel_
+# AddressLine1, placeholder "Street Address, City & State" — the separate
+# location box (#SearchByAddress_AddressLine2) is gone, which made every row an
+# INPUT_ERROR ("city box found: False"). The site's own autocomplete fills it as
+# "<street>, <City, ST>" and clicks search; typing "3401 Oak Hill Drive,
+# Granbury, Texas" and clicking lands on /address/3401-oak-hill-drive/granbury/
+# texas (verified live). The two-box layout is still handled if it comes back.
 ADDRESS_PANEL_SELECTOR = '#pills-search-by-address'
 STREET_INPUT_SELECTOR = (
     '#SearchCriteriaViewModel_AddressLine1, input[name="SearchCriteriaViewModel.AddressLine1"]'
@@ -320,15 +325,19 @@ async def fill_address_form(page, address, city, state, el_timeout: int) -> str:
 
     panel = await _visible_address_panel(page, timeout=el_timeout)
     street_field = await first_visible(panel, STREET_INPUT_SELECTOR, timeout=el_timeout)
-    city_field = await first_visible(panel, CITY_INPUT_SELECTOR, timeout=el_timeout)
-    if street_field is None or city_field is None:
-        return (f"Address panel is missing an input "
-                f"(street box found: {street_field is not None}, "
-                f"city box found: {city_field is not None}) — selectors may be stale.")
+    if street_field is None:
+        return ("Address panel has no visible address box — selectors may be stale "
+                "(re-check with tools/dump_search_form.py --source cyber).")
 
     if "," not in city_state:
         return (f"Location is {city_state!r} but this site needs 'City, State' — "
                 f"the input row is missing its city or state.")
+
+    # Current layout: one box for the whole address. Short ceiling — the box
+    # either exists in the visible panel or this is the single-field page.
+    city_field = await first_visible(panel, CITY_INPUT_SELECTOR, timeout=500)
+    if city_field is None:
+        return await _fill_single_address_box(street_field, address, city_state)
 
     fields = {"Street Address": street_field, "City/State": city_field}
     problems = []
@@ -347,6 +356,28 @@ async def fill_address_form(page, address, city, state, el_timeout: int) -> str:
                        f"{attempt}: {'; '.join(problems)}")
 
     return "Could not put the search data into the right boxes: " + "; ".join(problems)
+
+
+def single_address_query(address: str, city_state: str) -> str:
+    """Pure: the text for the site's single address box — "<street>, <City, ST>",
+    exactly what its own autocomplete writes there."""
+    return f"{(address or '').strip()}, {(city_state or '').strip()}"
+
+
+async def _fill_single_address_box(field, address, city_state) -> str:
+    """Type the whole address into the single box and read it back."""
+    expected = single_address_query(address, city_state)
+    problems = []
+    for attempt, dismiss in ((1, "blur"), (2, "none")):
+        await fill_input(field, expected, "Address", dismiss=dismiss)
+        actual = await read_values({"Address": field})
+        problems = check_fields_landed({"Address": expected}, actual)
+        if not problems:
+            logger.info(f"[SEARCH] Filled address box: {expected!r}")
+            return "OK"
+        logger.warning(f"[SEARCH] Address box did not fill as expected on attempt "
+                       f"{attempt}: {'; '.join(problems)}")
+    return "Could not put the address into the search box: " + "; ".join(problems)
 
 
 async def submit_address_form(page, el_timeout: int) -> bool:
@@ -376,10 +407,14 @@ async def _goto_address_results(page, street, city, state, settings) -> str:
                         timeout=settings.page_load_timeout)
     except Exception as e:
         logger.error(f"[SEARCH] Address results URL failed to load: {e}")
-        return "FAILED"
+        return "PROXY_FAILED" if is_proxy_error(str(e)) else "FAILED"
+    if await is_hard_block(page):
+        logger.error(f"[SEARCH] Results page blocked — "
+                     f"{block_guidance('cyberbackgroundchecks', settings.proxy_server, await blocked_because_rate_limited(page))}")
+        return "IP_BLOCKED"
     if await is_cloudflare_challenge(page):
         if not await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout):
-            return "CHALLENGE_FAILED"
+            return "IP_BLOCKED" if await is_hard_block(page) else "CHALLENGE_FAILED"
     if await is_blocked(page):
         logger.warning("[SEARCH] Blocked on the address results URL")
         return "FAILED"
@@ -423,7 +458,9 @@ async def search_property(page, target_name, address, city, state, settings) -> 
             logger.debug("[SEARCH] Search form not visible yet (possible challenge page)")
     except Exception as e:
         logger.error(f"[SEARCH] Failed to load the address search page: {e}")
-        return None
+        # A broken proxy (bad login, refused tunnel) fails every row the same
+        # way — say so, so the run switches proxy instead of failing them all.
+        return "PROXY_FAILED" if is_proxy_error(str(e)) else None
 
     # A Cloudflare *block* is not a CAPTCHA: report it at once rather than
     # waiting for a widget that will never appear.
@@ -487,7 +524,16 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         except Exception as e:
             logger.warning(f"[SEARCH] Timeout waiting for results: {e}")
 
-    # Step 7: Post-search Cloudflare or blocks
+    # Step 7: Post-search Cloudflare or blocks.
+    # A block first: Cloudflare blocks this site's results URLs on IPs it let
+    # through to the search page (measured: "Attention Required! | Cloudflare"
+    # right after a good submit). is_cloudflare_challenge() also matches that
+    # title, so without this the row waited on a "CAPTCHA" with nothing to solve
+    # and retried the same blocked IP three times instead of rotating.
+    if await is_hard_block(page):
+        logger.error(f"[SEARCH] Results page blocked — "
+                     f"{block_guidance('cyberbackgroundchecks', settings.proxy_server, await blocked_because_rate_limited(page))}")
+        return "IP_BLOCKED"
     if await is_cloudflare_challenge(page):
         logger.info("[SEARCH] Post-search Cloudflare challenge — waiting for solve...")
         solved = await wait_for_manual_captcha_solve(page, settings.captcha_solve_timeout)
@@ -531,6 +577,8 @@ async def search_property(page, target_name, address, city, state, settings) -> 
         logger.warning(f"[SEARCH] No results for {address!r} — this site cannot search a "
                        f"unit number, retrying at building level: {building!r}")
         landed = await _goto_address_results(page, building, city, state, settings)
+        if landed in ("IP_BLOCKED", "PROXY_FAILED"):
+            return landed
         if landed == "OK":
             await wait_for_any(page, RESULTS_READY_SELECTOR, timeout=el_timeout)
 

@@ -43,11 +43,21 @@ from web_crawler.timing import RowTimer, format_duration, summarize_rows
 logger = logging.getLogger(__name__)
 
 
+# Sources that pause the run on a CAPTCHA (notify, wait until solved) and whose
+# search_property takes row_label/timer/fresh. Both have their own rate limiter.
+PAUSING_SOURCES = ("tps", "fps")
+SITE_NAMES = {"tps": "TruePeopleSearch", "fps": "FastPeopleSearch",
+              "cyber": "CyberBackgroundChecks"}
+
+
 def _get_search_module(source: str):
     """Import and return the appropriate search module based on source."""
     if source == "cyber":
         from web_crawler import cyber_search
         return cyber_search
+    if source == "fps":
+        from web_crawler import fps_search
+        return fps_search
     else:
         from web_crawler import browser_search as tps_search
         return tps_search
@@ -170,8 +180,9 @@ def parse_args(argv=None):
                    help="Regenerate results.xlsx from results.csv and exit")
 
     # Source site
-    p.add_argument("--source", choices=["tps", "cyber"], default="tps",
-                  help="Data source: tps (truepeoplesearch.com) or cyber (cyberbackgroundchecks.com)")
+    p.add_argument("--source", choices=["tps", "fps", "cyber"], default="tps",
+                  help="Data source: tps (truepeoplesearch.com), fps (fastpeoplesearch.com) "
+                       "or cyber (cyberbackgroundchecks.com)")
 
     return p.parse_args(argv)
 
@@ -281,7 +292,7 @@ async def clear_cf_cookies(context, page, host_fragment: str) -> int:
 
 
 def _target_host(source: str) -> str:
-    return "cyberbackgroundchecks" if source == "cyber" else "truepeoplesearch"
+    return {"cyber": "cyberbackgroundchecks", "fps": "fastpeoplesearch"}.get(source, "truepeoplesearch")
 
 
 def next_proxy(candidates, tried, current=""):
@@ -309,7 +320,8 @@ def next_proxy(candidates, tried, current=""):
     return None
 
 
-def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0) -> str:
+def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0,
+                        site: str = "TruePeopleSearch") -> str:
     """Pure: what to tell the operator when TPS's rate limit follows the browser
     from proxy to proxy.
 
@@ -323,7 +335,7 @@ def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0) -> st
 
     where = (f" — it followed this browser across {proxies_tried} proxies"
              if proxies_tried > 1 else "")
-    msg = (f"TruePeopleSearch is rate-limiting this browser, not just the IP{where}. "
+    msg = (f"{site} is rate-limiting this browser, not just the IP{where}. "
            "Switching proxies won't help and every switch costs a CAPTCHA, so the run "
            "stops here (progress is saved).")
     if expires_at:
@@ -548,7 +560,7 @@ async def _run(settings, control=None):
     # operator is notified and the run continues the moment it is solved. Waiting
     # is only wasteful when something else could be tried, which is why this is
     # not the policy for the other sources.
-    if settings.source == "tps" and not settings.captcha_block_until_solved:
+    if settings.source in PAUSING_SOURCES and not settings.captcha_block_until_solved:
         # An explicit --captcha-timeout wins; only the untouched default (300) is
         # replaced by "wait as long as it takes".
         from web_crawler.config import DEFAULTS
@@ -641,25 +653,31 @@ async def _run(settings, control=None):
                         # attempt may use the search bar of the page it is on.
                         **({"row_label": row_label, "timer": row_timer,
                             "fresh": attempt > 1}
-                           if settings.source == "tps" else {}))
+                           if settings.source in PAUSING_SOURCES else {}))
 
-                    if data != "IP_BLOCKED":
+                    if data not in ("IP_BLOCKED", "PROXY_FAILED"):
                         consecutive_rate_limits = 0
-                    if data == "IP_BLOCKED":
+                    if data in ("IP_BLOCKED", "PROXY_FAILED"):
+                        # PROXY_FAILED: the proxy itself is broken (bad login,
+                        # refused tunnel) — every row would fail the same way, so
+                        # switch proxy exactly as for a block.
+                        proxy_broken = data == "PROXY_FAILED"
                         # TPS's own rate limit (not a Cloudflare block)? If it
                         # follows us to the next proxy too, it is on the browser:
                         # stop instead of making the operator solve a CAPTCHA per
                         # proxy for searches that will be refused anyway.
-                        rate_limited = (settings.source == "tps"
+                        rate_limited = (not proxy_broken and settings.source in PAUSING_SOURCES
                                         and await blocked_because_rate_limited(page))
-                        consecutive_rate_limits = consecutive_rate_limits + 1 if rate_limited else 0
+                        if not proxy_broken:
+                            consecutive_rate_limits = consecutive_rate_limits + 1 if rate_limited else 0
                         if rate_limited and consecutive_rate_limits >= settings.rate_limit_stop_after:
                             guidance = rate_limit_guidance(await _browser_flag_expiry(context),
-                                                           proxies_tried=consecutive_rate_limits)
+                                                           proxies_tried=consecutive_rate_limits,
+                                                           site=SITE_NAMES.get(settings.source, settings.source))
                             logger.error(f"[ROW {idx}] {guidance}")
                             if settings.notify_on_captcha:
                                 from web_crawler import notify
-                                notify.toast("Run stopped: TruePeopleSearch rate limit",
+                                notify.toast(f"Run stopped: {SITE_NAMES.get(settings.source, settings.source)} rate limit",
                                              "Switching proxies won't help. See the log for "
                                              "when to try again.")
                             rate_limit_abort = True
@@ -671,14 +689,14 @@ async def _run(settings, control=None):
                         candidate = next_proxy(proxy_candidates, tried_proxies,
                                                settings.proxy_server)
                         if candidate is None:
-                            logger.error(f"[ROW {idx}] IP is blocked and no untried proxy is "
-                                         f"left — stopping the run so progress is kept.")
+                            logger.error(f"[ROW {idx}] {'This proxy is broken' if proxy_broken else 'IP is blocked'} "
+                                         f"and no untried proxy is left — stopping the run so progress is kept.")
                             logger.error(f"[ROW {idx}] {block_guidance(settings.source, settings.proxy_server, rate_limited)}")
                             rate_limit_abort = rate_limited
                             blocked_abort = True
                             break
                         logger.warning(f"[ROW {idx}] This IP was refused "
-                                       f"({'TPS rate limit' if rate_limited else 'Cloudflare block'}) "
+                                       f"({'proxy error: bad login or refused connection' if proxy_broken else 'TPS rate limit' if rate_limited else 'Cloudflare block'}) "
                                        f"— rotating to the next proxy and relaunching Chrome.")
                         tried_proxies.append(candidate)
                         server, user, password = parse_proxy(candidate)

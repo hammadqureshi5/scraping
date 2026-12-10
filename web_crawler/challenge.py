@@ -72,6 +72,9 @@ RATE_LIMIT_CONTENT_MARKERS = (
 # check every attempt, i.e. the CAPTCHA that "comes back again and again".
 SITE_CHECK_URL_MARKERS = (
     "/more/check",
+    # FastPeopleSearch's own check: right after an address search it can send
+    # the browser to /bot-check?redirect=<results URL> (measured 2026-12-09).
+    "/bot-check",
 )
 SITE_CHECK_TITLE_MARKERS = (
     "| one moment",
@@ -183,6 +186,30 @@ def classify_page(title: str = "", content: str = "", url: str = "",
         return UNKNOWN
 
     return OK
+
+
+# Chrome network errors that mean the PROXY is unusable — bad credentials, the
+# proxy refusing or failing to tunnel — as opposed to the target site's answer.
+# Measured 2026-12-09: one entry in proxies.txt answered 407 to its credentials,
+# every navigation failed with ERR_INVALID_AUTH_CREDENTIALS, and because that was
+# treated as an ordinary failed attempt the run marked 92 rows FAILED in a row
+# instead of moving to the next proxy.
+PROXY_ERROR_MARKERS = (
+    "err_invalid_auth_credentials",
+    "err_proxy_connection_failed",
+    "err_tunnel_connection_failed",
+    "err_proxy_auth_unsupported",
+    "err_proxy_auth_requested",
+    "err_proxy_certificate_invalid",
+    "err_no_supported_proxies",
+    "err_mandatory_proxy_configuration_failed",
+)
+
+
+def is_proxy_error(message: str) -> bool:
+    """Pure: does a navigation error say the proxy itself is broken?"""
+    low = (message or "").lower()
+    return any(m in low for m in PROXY_ERROR_MARKERS)
 
 
 def is_site_check(title: str = "", content: str = "", url: str = "") -> bool:
