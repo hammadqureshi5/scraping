@@ -11,11 +11,20 @@
   crash-safe source of truth).
 """
 
+import contextlib
 import csv
 import datetime
 import logging
 import os
 import re
+import time
+
+try:  # Windows (the supported platform)
+    import msvcrt
+    fcntl = None
+except ImportError:  # pragma: no cover
+    msvcrt = None
+    import fcntl
 
 from web_crawler.records import OUTPUT_FIELDNAMES, STATUS_SUCCESS
 
@@ -103,8 +112,51 @@ def read_input_csv(path: str) -> list:
     return rows
 
 
+# ── Cross-process lock on results.csv ───────────────────────
+# Several scrapers (one per scraper profile) share one results.csv. Saving a
+# row is read-modify-write of the whole file, so two scrapers saving at the
+# same moment would each write back the file *without* the other's new row.
+# Every read-modify-write therefore holds an OS lock on "<results>.lock". The
+# lock belongs to the process, so it is released even if a scraper crashes.
+_LOCK_TIMEOUT = 60   # seconds
+
+
+@contextlib.contextmanager
+def results_lock(output_path: str, timeout: float = _LOCK_TIMEOUT):
+    lock_path = output_path + ".lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:  # pragma: no cover - non-Windows
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{lock_path} stayed locked for {timeout:.0f}s")
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 # ── Resume support ──────────────────────────────────────────
-def load_completed_rows(output_path: str) -> dict:
+def _load_completed_rows_unlocked(output_path: str) -> dict:
     """Return {'Input Row #': Status} for rows already present in the output CSV.
 
     Used to resume a run without re-scraping rows saved previously (the status
@@ -196,7 +248,7 @@ def _append_fallback(data: dict, output_path: str):
         logger.error(f"[ERROR] Fallback save failed: {e}")
 
 
-def save_single_result(data: dict, output_path: str):
+def _save_single_result_unlocked(data: dict, output_path: str):
     """Upsert a single result row by 'Input Row #' so the file always holds one
     row per input location: a new row replaces an existing one of equal-or-lower
     outcome rank (a real result overwrites a FAILED/NOT_FOUND placeholder, never
@@ -210,7 +262,7 @@ def save_single_result(data: dict, output_path: str):
                 csv.DictWriter(f, fieldnames=OUTPUT_FIELDNAMES,
                                extrasaction="ignore").writerow(data)
             logger.info(f"[OUTPUT] Appended row {data.get('Input Row #', '?')} (old-format file)")
-            return
+            return True
 
         order, by_key = [], {}
         for rec in existing:
@@ -230,9 +282,11 @@ def save_single_result(data: dict, output_path: str):
 
         _write_all(output_path, [by_key[k] for k in order])
         logger.info(f"[OUTPUT] Saved row {data.get('Input Row #', '?')} to {output_path}")
+        return True
     except PermissionError:
         logger.error(f"[ERROR] COULD NOT SAVE TO {output_path} — file is open in another program")
         _append_fallback(data, output_path)
+        return False
 
 
 def save_results(results: list, output_path: str):
@@ -242,7 +296,7 @@ def save_results(results: list, output_path: str):
         save_single_result(record, output_path)
 
 
-def dedupe_results_file(output_path: str) -> int:
+def _dedupe_results_file_unlocked(output_path: str) -> int:
     """Collapse the results file to one row per 'Input Row #', keeping the
     highest-ranked outcome and preserving first-seen order. Returns the number
     of rows removed. No-op (returns 0) if the file is missing or old-format."""
@@ -264,6 +318,122 @@ def dedupe_results_file(output_path: str) -> int:
         _write_all(output_path, deduped)
         logger.info(f"[OUTPUT] Deduped {output_path}: removed {removed} duplicate row(s)")
     return removed
+
+
+
+# ── Locked entry points (safe with several scrapers on one results.csv) ─────
+def load_completed_rows(output_path: str) -> dict:
+    """Return {'Input Row #': Status} for rows already present in the output CSV
+    (see _load_completed_rows_unlocked), read under the results lock."""
+    if not os.path.exists(output_path):
+        return {}
+    try:
+        with results_lock(output_path):
+            return _load_completed_rows_unlocked(output_path)
+    except TimeoutError:
+        logger.warning("[RESUME] results.csv is busy (another scraper?) — reading it unlocked")
+        return _load_completed_rows_unlocked(output_path)
+
+
+def save_single_result(data: dict, output_path: str):
+    """Upsert one result row by 'Input Row #' (see _save_single_result_unlocked),
+    holding the results lock so another scraper's save can't erase this row or
+    be erased by it. If the lock can't be had, the row goes to a timestamped
+    copy rather than being lost — and any such copies are merged back the next
+    time a save succeeds."""
+    try:
+        with results_lock(output_path):
+            saved = _save_single_result_unlocked(data, output_path)
+            if saved and _backup_files(output_path):
+                try:
+                    _merge_backups_unlocked(output_path)
+                except PermissionError:
+                    pass   # still open in Excel: merge at a later save / export
+    except TimeoutError as e:
+        logger.error(f"[ERROR] {e} — saving this row to a backup copy instead")
+        _append_fallback(data, output_path)
+
+
+# Backup copies written while results.csv was locked (open in Excel, usually):
+# "results_YYYYMMDD_HHMMSS.csv". Measured 2026-12-10: 18 rows (#52-#69, 12 of them
+# SUCCESS) sat in 19 such files, absent from results.csv and results.xlsx, and
+# resume would have scraped them again — nothing ever merged them back.
+_BACKUP_RE = re.compile(r"_(\d{8})_(\d{6})\.csv$")
+BACKUP_DIRNAME = "results_backups"
+
+
+def _backup_files(output_path: str) -> list:
+    folder = os.path.dirname(os.path.abspath(output_path))
+    stem = os.path.splitext(os.path.basename(output_path))[0]
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return sorted(os.path.join(folder, n) for n in names
+                  if n.startswith(stem + "_") and _BACKUP_RE.search(n))
+
+
+def _merge_backups_unlocked(output_path: str) -> int:
+    """Fold every backup copy into results.csv (best outcome per row wins),
+    then move the merged copies into results_backups/. Returns rows merged."""
+    files = _backup_files(output_path)
+    if not files:
+        return 0
+    merged = 0
+    existing = _read_existing(output_path)
+    if existing is None:            # old-format main file: can't merge safely
+        return 0
+    order, by_key = [], {}
+    for rec in existing:
+        k = _row_key(rec)
+        if k not in by_key:
+            order.append(k)
+        by_key[k] = rec
+    for path in files:
+        try:
+            with open(path, "r", newline="", encoding="utf-8") as f:
+                for rec in csv.DictReader(f):
+                    k = _row_key(rec)
+                    if not k:
+                        continue
+                    if k not in by_key:
+                        order.append(k)
+                        by_key[k] = rec
+                        merged += 1
+                    elif _priority(rec) > _priority(by_key[k]):
+                        by_key[k] = rec
+                        merged += 1
+        except OSError as e:
+            logger.warning(f"[OUTPUT] Could not read backup {os.path.basename(path)}: {e}")
+            return 0
+    _write_all(output_path, [by_key[k] for k in order])
+    dest = os.path.join(os.path.dirname(os.path.abspath(output_path)), BACKUP_DIRNAME)
+    os.makedirs(dest, exist_ok=True)
+    for path in files:
+        try:
+            os.replace(path, os.path.join(dest, os.path.basename(path)))
+        except OSError:
+            pass
+    logger.info(f"[OUTPUT] Merged {merged} row(s) from {len(files)} backup file(s) into "
+                f"{os.path.basename(output_path)} (backups moved to {BACKUP_DIRNAME}/)")
+    return merged
+
+
+def merge_backup_files(output_path: str) -> int:
+    """Merge stranded backup copies into results.csv now (under the lock)."""
+    if not _backup_files(output_path) or not os.path.exists(output_path):
+        return 0
+    with results_lock(output_path):
+        return _merge_backups_unlocked(output_path)
+
+
+def dedupe_results_file(output_path: str) -> int:
+    """Collapse the results file to one row per 'Input Row #' (see
+    _dedupe_results_file_unlocked), under the results lock."""
+    if not os.path.exists(output_path):
+        return 0
+    with results_lock(output_path):
+        return _dedupe_results_file_unlocked(output_path)
 
 
 # ── xlsx export ─────────────────────────────────────────────
@@ -453,8 +623,14 @@ def export_xlsx(csv_path: str, xlsx_path: str, input_csv: str = None) -> bool:
         logger.warning(f"[XLSX] No data to export — {csv_path} is missing or empty.")
         return False
 
-    with open(csv_path, "r", newline="", encoding="utf-8") as f:
-        rows = list(csv.reader(f))
+    # Under the results lock: another scraper may be rewriting the file.
+    try:
+        with results_lock(csv_path):
+            with open(csv_path, "r", newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+    except TimeoutError:
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
     if not rows:
         logger.warning(f"[XLSX] No rows found in {csv_path}.")
         return False

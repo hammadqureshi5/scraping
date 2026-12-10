@@ -30,6 +30,13 @@ results_*.xlsx
 
 # Dedicated Chrome profile for the scraper (extensions, cookies, cache)
 .chrome-profile/
+# One browser per scraper profile (profiles.json), same contents
+.chrome-profiles/
+# Lock file several scrapers use while writing results.csv
+results*.csv.lock
+results*.csv.tmp
+# Backup copies of results (PII) merged back into results.csv
+results_backups/
 
 # OS / editor
 .DS_Store

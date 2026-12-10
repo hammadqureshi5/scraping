@@ -209,6 +209,11 @@ class Settings:
     require_vpn: bool = False
     skip_vpn_check: bool = False
 
+    # ── Scraper profile (several scrapers at once) ──────────
+    # Name from profiles.json; sets user_data_dir, cdp_port, log_file and the
+    # starting proxy for this run. "" = the default single scraper.
+    scraper_profile: str = ""
+
     # ── Source site ──────────────────────────────────────────
     source: str = "tps"  # "tps" or "cyber"
 
@@ -252,6 +257,7 @@ _ENV_MAP = {
     "dwell_scale": ("WEB_CRAWLER_DWELL_SCALE", float),
     "reuse_search_page": ("WEB_CRAWLER_REUSE_SEARCH_PAGE", lambda v: _parse_bool(v)),
     "rate_limit_stop_after": ("WEB_CRAWLER_RATE_LIMIT_STOP_AFTER", int),
+    "scraper_profile": ("WEB_CRAWLER_SCRAPER_PROFILE", str),
 }
 
 # Maps Settings field -> argparse attribute name (when they differ / to be
@@ -276,6 +282,7 @@ _CLI_MAP = {
     "request_delay_min": "delay_min",
     "request_delay_max": "delay_max",
     "dwell_scale": "dwell_scale",
+    "scraper_profile": "scraper_profile",
 }
 
 _FIELD_NAMES = {f.name for f in fields(Settings)}
@@ -394,6 +401,41 @@ def load_settings(args=None) -> Settings:
         updates["reuse_search_page"] = False
 
     final = replace(settings, **updates) if updates else settings
+    final = _apply_scraper_profile(final, get)
     # Split a combined user:pass@host:port --proxy (and any --proxy-auth) into
     # proxy_server + proxy_username/password so Chrome gets a bare host:port.
     return _normalize_proxy(final, get("proxy_auth", None))
+
+
+def _apply_scraper_profile(settings: Settings, get) -> Settings:
+    """Point the run at its scraper profile (see web_crawler.profiles): its own
+    Chrome user-data dir, debugging port, log file and starting proxy. Explicit
+    --user-data-dir / --cdp-port / --proxy on the command line still win.
+
+    A profile name passed as --profile (which otherwise names a Chrome profile
+    folder *inside* one user-data dir) is taken as the scraper profile: that
+    is almost certainly what was meant, and the other reading would put two
+    scrapers in one Chrome."""
+    from web_crawler import profiles as _profiles
+
+    defined = _profiles.load_profiles(_profiles.profiles_path(PROJECT_DIR))
+    name = settings.scraper_profile
+    if not name:
+        cli_profile = get("profile", None)
+        if cli_profile and cli_profile in defined:
+            name = cli_profile
+            settings = replace(settings, profile_dir=DEFAULTS.profile_dir)
+    if not name:
+        return settings
+    prof = _profiles.resolve_profile(name, defined, PROJECT_DIR)   # ValueError if unknown
+    updates = {"scraper_profile": name, "log_file": prof["log_file"]}
+    if get("user_data_dir", None) is None:
+        updates["user_data_dir"] = prof["user_data_dir"]
+    if get("cdp_port", None) is None:
+        updates["cdp_port"] = prof["cdp_port"]
+    if not get("proxy", None) and prof["start_proxy"]:
+        updates["proxy_server"] = _profiles.proxy_line_for(
+            prof["start_proxy"], read_proxy_file(settings.proxy_file))
+        updates["proxy_username"] = ""
+        updates["proxy_password"] = ""
+    return replace(settings, **updates)

@@ -1,0 +1,8 @@
+{
+  "_help": "One entry per scraper that can run at the same time. Run one with: python -m web_crawler --scraper-profile p1 ... Each gets its own Chrome (folder .chrome-profiles/<name>), Chrome port and log file scraper_<name>.log. start_proxy is host:port only (the login is taken from proxies.txt); --proxy on the command line overrides it. Install NopeCHA once per profile: python -m web_crawler --scraper-profile p1 --setup-profile",
+  "profiles": {
+    "p1": {"cdp_port": 9231, "start_proxy": "23.26.71.145:5628"},
+    "p2": {"cdp_port": 9232, "start_proxy": "104.239.107.47:5699"},
+    "p3": {"cdp_port": 9233, "start_proxy": "198.46.161.42:5092"}
+  }
+}

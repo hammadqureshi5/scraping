@@ -361,6 +361,38 @@ challenged far more aggressively than form submissions — the form path (with i
 referer) is the primary route on purpose, and the direct-URL builders are the
 fallback.
 
+### Several scrapers at once: scraper profiles (`--scraper-profile`)
+
+`profiles.json` (tracked, no secrets) defines named scraper profiles — p1, p2,
+p3 to start. `--scraper-profile p1` (or `WEB_CRAWLER_SCRAPER_PROFILE`; a defined
+name given as `--profile` is taken the same way) makes the run use that
+profile's **own Chrome user-data dir** (`.chrome-profiles/p1`, gitignored), **own
+CDP port** (9231…; 9222 stays the default scraper's), **own log**
+(`scraper_p1.log`, every line tagged `[p1]`) and, when no `--proxy` is given, its
+`start_proxy` — a bare host:port whose credentials `profiles.proxy_line_for`
+takes from proxies.txt. Explicit `--user-data-dir/--cdp-port/--proxy` win
+(`config._apply_scraper_profile`). An unknown name is added with the next free
+port (`profiles.ensure_profile`). `--setup-profile` opens that profile's Chrome,
+runs the NopeCHA preflight with a 30-minute window, and exits. The user starts
+each worker with its own `--start/--end`; all share proxies.txt for rotation.
+
+Profiles are fresh on purpose: copying `.chrome-profile` would carry TPS's
+`bfjs` browser ID and its 24-hour `_bfp` throttle marker into every profile.
+
+Two things had to change for them to coexist:
+
+- `_pids_using_user_data_dir` matched the user-data dir as a *substring*, and
+  `.chrome-profile` is the start of `.chrome-profiles\p1` (and `p1` of `p10`), so
+  launching one scraper killed the others' Chrome. It now matches the whole
+  path (followed by a quote, whitespace or the end). Verified live: p2's
+  browser PID survives a p1 relaunch.
+- `results.csv` is read-modify-written on every save. All writers now hold an
+  OS lock on `results.csv.lock` (`storage.results_lock`: `msvcrt.locking`,
+  released if the process dies) — `save_single_result`, `dedupe_results_file`,
+  `load_completed_rows` and the CSV read in `export_xlsx`. A save that can't get
+  the lock in 60s goes to the timestamped backup copy rather than being lost.
+  Tested with three processes saving 75 rows concurrently.
+
 ### Chrome profile resolution
 
 `Settings.profile_dir` names a profile *inside* `user_data_dir`. Chrome silently

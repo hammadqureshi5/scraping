@@ -16,6 +16,7 @@ another instance already owns the user-data-dir.
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -242,11 +243,16 @@ def _pids_using_user_data_dir(processes, user_data_dir):
     This is how we scope the kill to ONLY the project's own Chrome — your
     everyday Chrome (a different user-data dir) is matched out and left running.
     Matching is path-normalized and case-insensitive (Windows paths)."""
-    needle = os.path.normpath(user_data_dir).lower()
+    needle = os.path.normpath(user_data_dir).lower().replace("/", "\\") if user_data_dir else ""
+    # The dir must match as a WHOLE path, not as a prefix: ".chrome-profile" is
+    # the start of ".chrome-profiles\p1", and "...\p1" the start of "...\p10" —
+    # a plain substring test let launching one scraper kill the Chrome of every
+    # other scraper profile running at the same time.
+    pattern = re.compile(re.escape(needle) + r'(?=["\s]|\\?$|\\?["\s])') if needle else None
     pids = []
     for proc in processes:
         cmd = (proc.get("CommandLine") or "").lower().replace("/", "\\")
-        if needle and needle in cmd:
+        if pattern and pattern.search(cmd):
             pid = proc.get("ProcessId")
             if pid is not None:
                 pids.append(int(pid))

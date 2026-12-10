@@ -35,7 +35,7 @@ from web_crawler.records import (
     STATUS_SUCCESS, display_record, make_status_record,
 )
 from web_crawler.storage import (
-    dedupe_results_file, export_xlsx, load_completed_rows, read_input_csv,
+    dedupe_results_file, export_xlsx, load_completed_rows, merge_backup_files, read_input_csv,
     save_single_result,
 )
 from web_crawler.timing import RowTimer, format_duration, summarize_rows
@@ -93,8 +93,10 @@ class RunControl:
             await asyncio.sleep(0.2)
 
 
-def _setup_logging(log_file: str):
-    """Configure logging to stdout + the run log file (UTF-8)."""
+def _setup_logging(log_file: str, tag: str = ""):
+    """Configure logging to stdout + the run log file (UTF-8). *tag* (the scraper
+    profile name) is put on every line, so several scrapers' windows and logs
+    can't be confused."""
     # Fix Windows console encoding so emoji/box-drawing chars don't crash.
     try:
         if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -105,7 +107,7 @@ def _setup_logging(log_file: str):
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
+        format="%(asctime)s " + (f"[{tag}] " if tag else "") + "[%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
             logging.StreamHandler(sys.stdout),
@@ -143,6 +145,13 @@ def parse_args(argv=None):
     p.add_argument("--user-data-dir", help="Chrome user-data dir (auto-detected if omitted)")
     p.add_argument("--profile", help="Chrome profile directory name (e.g. 'Profile 11')")
     p.add_argument("--cdp-port", type=int, help="Chrome remote debugging port")
+    p.add_argument("--scraper-profile",
+                   help="Run in this scraper profile from profiles.json (p1, p2, p3 ...): its own "
+                        "Chrome, port, log file and starting proxy, so several scrapers can "
+                        "run at once. A new name is added to profiles.json automatically.")
+    p.add_argument("--setup-profile", action="store_true",
+                   help="Open the scraper profile's Chrome, make sure the NopeCHA solver is "
+                        "installed in it, then exit (do this once per new profile)")
     p.add_argument("--proxy", help="Proxy as host:port, or user:pass@host:port for authenticated proxies")
     p.add_argument("--proxy-auth", help="Proxy credentials as user:pass (alternative to embedding them in --proxy)")
     p.add_argument("--delay-min", type=float,
@@ -318,6 +327,19 @@ def next_proxy(candidates, tried, current=""):
         if candidate and key(candidate) not in used:
             return candidate
     return None
+
+
+def pacing_summary(settings) -> str:
+    """Pure: one line naming the pauses this run will use."""
+    lo, hi = sorted((float(settings.request_delay_min), float(settings.request_delay_max)))
+    scale = getattr(settings, "dwell_scale", 1.0)
+    parts = [f"Pause between rows: random {lo:.1f}-{hi:.1f}s (average ~{(lo + hi) / 2:.1f}s)"]
+    if getattr(settings, "source", "tps") in PAUSING_SOURCES:
+        r_lo, r_hi = settings.results_dwell_min * scale, settings.results_dwell_max * scale
+        d_lo, d_hi = settings.detail_dwell_min * scale, settings.detail_dwell_max * scale
+        parts.append(f"reading pauses x{scale:g}: results {r_lo:.0f}-{r_hi:.0f}s, "
+                     f"profile {d_lo:.0f}-{d_hi:.0f}s")
+    return "; ".join(parts)
 
 
 def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0,
@@ -568,10 +590,20 @@ async def _run(settings, control=None):
                    else settings.captcha_solve_timeout)
         settings = replace(settings, captcha_block_until_solved=True,
                            captcha_solve_timeout=timeout)
-        logger.info("[INIT] truepeoplesearch: a CAPTCHA will PAUSE the run (with a "
-                    "notification) until solved, instead of failing the row.")
+        logger.info(f"[INIT] {SITE_NAMES.get(settings.source, settings.source)}: a CAPTCHA "
+                    "will PAUSE the run (with a notification) until solved, instead of "
+                    "failing the row.")
+    # Say which pacing this run uses: a --delay-max (or dwell) that didn't take
+    # effect was otherwise only visible by reading every [DELAY] line.
+    logger.info(f"[INIT] {pacing_summary(settings)}")
 
     logger.info(f"[INIT] CSV loaded: {len(rows)} total records")
+    # Rows a previous run could only save to backup copies (results.csv was open
+    # in Excel) go back into results.csv first, so resume doesn't redo them.
+    try:
+        merge_backup_files(settings.output_csv)
+    except (PermissionError, TimeoutError) as e:
+        logger.warning(f"[OUTPUT] Could not merge backup copies yet ({e}) — close results.csv in Excel")
     rows = _select_rows(rows, settings)
     if not rows:
         logger.info("[INIT] Nothing left to process — all selected rows are already done.")
@@ -859,6 +891,8 @@ def _export(settings):
     """Export results.xlsx next to results.csv, reporting a locked file cleanly.
     Dedupes the CSV first so the workbook has one row per input location."""
     try:
+        # Rows saved to backup copies while results.csv was open in Excel.
+        merge_backup_files(settings.output_csv)
         dedupe_results_file(settings.output_csv)
     except PermissionError:
         logger.warning("[OUTPUT] Could not dedupe results.csv (locked) — exporting as-is.")
@@ -877,11 +911,56 @@ def _export(settings):
         logger.error(f"[XLSX] Export failed: {e}")
 
 
+async def _setup_profile(settings):
+    """Launch the profile's Chrome and run the solver preflight with a long
+    window, so NopeCHA can be installed before the first real run."""
+    settings = replace(settings, skip_solver_check=False,
+                       solver_setup_timeout=max(settings.solver_setup_timeout, 1800))
+    async with async_playwright() as pw:
+        browser, context, page, relay = await _start_browser(pw, settings, check_solver=False)
+        user_data_dir = settings.user_data_dir or chrome.default_user_data_dir()
+        profile_dir = chrome.resolve_profile_dir(user_data_dir, settings.profile_dir)
+        state = await ensure_captcha_solver(context, page, settings, user_data_dir, profile_dir)
+        if state == chrome.SOLVER_ENABLED:
+            logger.info("[PROFILE] Ready: NopeCHA is installed in this profile. Start scraping "
+                        "with the same --scraper-profile.")
+        else:
+            logger.error("[PROFILE] NopeCHA is still not enabled in this profile — run "
+                         "--setup-profile again and click 'Add to Chrome'.")
+        await _stop_relay(relay)
+
+
 def main(argv=None):
     """Console entry point."""
     args = parse_args(argv)
-    settings = load_settings(args)
-    _setup_logging(settings.log_file)
+    created_profile = False
+    if args.scraper_profile:
+        from web_crawler import profiles as _profiles
+        from web_crawler.config import PROJECT_DIR
+        try:
+            _, created_profile = _profiles.ensure_profile(
+                args.scraper_profile, _profiles.profiles_path(PROJECT_DIR))
+        except (ValueError, OSError) as e:
+            print(f"[ERROR] Scraper profile: {e}")
+            sys.exit(2)
+    try:
+        settings = load_settings(args)
+    except ValueError as e:
+        print(f"[ERROR] {e}")
+        sys.exit(2)
+    _setup_logging(settings.log_file, settings.scraper_profile)
+    if settings.scraper_profile:
+        if created_profile:
+            logger.info(f"[PROFILE] Created new scraper profile {settings.scraper_profile!r} "
+                        f"in profiles.json")
+        logger.info(f"[PROFILE] Scraper profile {settings.scraper_profile!r}: Chrome port "
+                    f"{settings.cdp_port}, browser data {settings.user_data_dir}, "
+                    f"log {os.path.basename(settings.log_file)}")
+
+    # --setup-profile: open this profile's Chrome, install/enable NopeCHA, exit.
+    if args.setup_profile:
+        asyncio.run(_setup_profile(settings))
+        return
 
     # --export-xlsx: regenerate the workbook from the CSV and exit.
     if args.export_xlsx:

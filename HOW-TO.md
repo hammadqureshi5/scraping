@@ -130,6 +130,34 @@ There is also a **Summary** tab in the spreadsheet showing how many of each stat
 - **Retrying failures:** to re-attempt only the rows marked **FAILED**, open
   `run_gui.bat` again, tick **"Retry previously failed rows"**, and click Start.
 
+### Running several scrapers at the same time
+
+Three scraper profiles are ready: **p1**, **p2**, **p3**. Each has its own Chrome
+window, its own log file (`scraper_p1.log` …) and starts on its own proxy. All of
+them save into the same `results.csv`, safely.
+
+1. **Once per profile**, install the CAPTCHA solver — a Chrome window opens on the
+   NopeCHA page; click **Add to Chrome**:
+   ```
+   python -m web_crawler --scraper-profile p1 --setup-profile
+   python -m web_crawler --scraper-profile p2 --setup-profile
+   python -m web_crawler --scraper-profile p3 --setup-profile
+   ```
+2. **Start each scraper in its own PowerShell window**, each with **different
+   rows**:
+   ```
+   python -m web_crawler --scraper-profile p1 --source fps --input input.csv --start 230 --end 260 --skip-vpn-check
+   python -m web_crawler --scraper-profile p2 --source fps --input input.csv --start 261 --end 290 --skip-vpn-check
+   python -m web_crawler --scraper-profile p3 --source fps --input input.csv --start 291 --end 320 --skip-vpn-check
+   ```
+   You don't need `--proxy`: each profile starts on its own proxy (set in
+   `profiles.json`). Add `--proxy …` to choose a different one.
+3. Watch all three Chrome windows for CAPTCHAs — each scraper waits for its own.
+
+Rules: never give two scrapers the **same rows** or the **same profile** at the
+same time. A new name (e.g. `--scraper-profile p4`) creates a new profile
+automatically — run its `--setup-profile` first.
+
 ---
 
 ## 7. Troubleshooting
