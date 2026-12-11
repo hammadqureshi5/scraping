@@ -238,7 +238,7 @@ def test_sheet_keeps_the_input_header_and_order():
 def test_success_fills_phone_blocks_and_emails():
     _, rows, statuses = build_client_rows(INPUT, RESULTS)
     assert rows[0][9] == BLOCKS
-    assert rows[0][10] == "john@example.com | jq@example.com"
+    assert rows[0][10] == "john@example.com\njq@example.com"   # one per line
     assert rows[0][11] == "John Q Example"
     assert statuses[0] == "SUCCESS"
 

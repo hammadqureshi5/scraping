@@ -182,6 +182,17 @@ class Settings:
     # longer. Falls back to the homepage whenever that page isn't usable, and
     # retries always start from the homepage. --no-page-reuse turns it off.
     reuse_search_page: bool = True
+    # Don't download images, fonts or video in the scraping tab. Nothing is read
+    # from them, and they were most of each row's proxy traffic — the provider
+    # bills by the GB, and the plan ran out after ~50-70 rows a day (measured
+    # 2026-12-11: every proxy answered 402 "Bandwidth limit reached").
+    # Cloudflare's challenge host is never blocked. --load-images turns it off.
+    save_bandwidth: bool = True
+    # Direct mode: no proxy at all and no rotation — every request leaves from
+    # this computer's own connection (or its VPN). Overrides --proxy, the
+    # scraper profile's start_proxy and proxies.txt. A block or rate limit
+    # then stops the run, since there is nothing to switch to.
+    direct_connection: bool = False
     # Stop the run when TPS's rate limit refuses this many proxies in a row: it
     # is then following the browser, not the IP, and each further switch only
     # costs the operator another CAPTCHA. 1 = stop at the first rate limit.
@@ -256,6 +267,8 @@ _ENV_MAP = {
     "detail_dwell_max": ("WEB_CRAWLER_DETAIL_DWELL_MAX", float),
     "dwell_scale": ("WEB_CRAWLER_DWELL_SCALE", float),
     "reuse_search_page": ("WEB_CRAWLER_REUSE_SEARCH_PAGE", lambda v: _parse_bool(v)),
+    "save_bandwidth": ("WEB_CRAWLER_SAVE_BANDWIDTH", lambda v: _parse_bool(v)),
+    "direct_connection": ("WEB_CRAWLER_DIRECT", lambda v: _parse_bool(v)),
     "rate_limit_stop_after": ("WEB_CRAWLER_RATE_LIMIT_STOP_AFTER", int),
     "scraper_profile": ("WEB_CRAWLER_SCRAPER_PROFILE", str),
 }
@@ -399,12 +412,19 @@ def load_settings(args=None) -> Settings:
 
     if get("no_page_reuse", False):
         updates["reuse_search_page"] = False
+    if get("load_images", False):
+        updates["save_bandwidth"] = False
+    if get("direct", False):
+        updates["direct_connection"] = True
 
     final = replace(settings, **updates) if updates else settings
     final = _apply_scraper_profile(final, get)
     # Split a combined user:pass@host:port --proxy (and any --proxy-auth) into
     # proxy_server + proxy_username/password so Chrome gets a bare host:port.
-    return _normalize_proxy(final, get("proxy_auth", None))
+    final = _normalize_proxy(final, get("proxy_auth", None))
+    if final.direct_connection:
+        final = replace(final, proxy_server="", proxy_username="", proxy_password="")
+    return final
 
 
 def _apply_scraper_profile(settings: Settings, get) -> Settings:

@@ -32,7 +32,7 @@ from web_crawler.config import load_settings, parse_proxy, read_proxy_file
 from web_crawler.proxy_auth import start_proxy_relay
 from web_crawler.records import (
     STATUS_FAILED, STATUS_INPUT_ERROR, STATUS_LOW_CONFIDENCE, STATUS_NOT_FOUND,
-    STATUS_SUCCESS, display_record, make_status_record,
+    STATUS_SUCCESS, display_record, has_contact_data, make_status_record,
 )
 from web_crawler.storage import (
     dedupe_results_file, export_xlsx, load_completed_rows, merge_backup_files, read_input_csv,
@@ -91,6 +91,43 @@ class RunControl:
         """Block (without busy-spinning the CPU) while paused, unless stopped."""
         while self._paused.is_set() and not self._stopped.is_set():
             await asyncio.sleep(0.2)
+
+
+class FileRunControl:
+    """RunControl for a scraper running as its own process (the GUI starts one
+    process per scraper profile). The GUI writes one word into *path* —
+    ``pause``, ``stop`` or ``run`` — and the run loop reads it at each row
+    boundary, the same clean point the in-process RunControl uses. A missing or
+    unreadable file means "run"."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def _word(self) -> str:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                return f.read().strip().lower()
+        except OSError:
+            return ""
+
+    @property
+    def stopped(self) -> bool:
+        return self._word() == "stop"
+
+    @property
+    def paused(self) -> bool:
+        return self._word() == "pause"
+
+    async def wait_while_paused(self):
+        announced = False
+        while self.paused:
+            if not announced:
+                logger.info("[PAUSE] Paused from the GUI — waiting before the next row "
+                            "(progress is saved).")
+                announced = True
+            await asyncio.sleep(0.5)
+        if announced and not self.stopped:
+            logger.info("[PAUSE] Resumed.")
 
 
 def _setup_logging(log_file: str, tag: str = ""):
@@ -162,6 +199,9 @@ def parse_args(argv=None):
     p.add_argument("--no-page-reuse", action="store_true",
                    help="Load the homepage for every row instead of searching from the "
                         "search bar of the page the previous row ended on")
+    p.add_argument("--load-images", action="store_true",
+                   help="Download images, fonts and video too (by default they are skipped "
+                        "to save proxy bandwidth, which the provider bills by the GB)")
     p.add_argument("--dwell-scale", type=float,
                    help="Multiply the 'reading' pauses on the results and profile pages "
                         "(default 1.0 = 12-18s and 9-15s). 0.5 = about 13s faster per row; "
@@ -169,6 +209,9 @@ def parse_args(argv=None):
     p.add_argument("--captcha-timeout", type=int,
                    help="Seconds to wait for a CAPTCHA solve. 0 = wait indefinitely "
                         "(the default for --source tps, which pauses rather than skip a row)")
+    p.add_argument("--direct", action="store_true",
+                   help="Use this computer's own IP (or its VPN): no proxy and no proxy "
+                        "rotation, even if --proxy, the profile or proxies.txt names one")
     p.add_argument("--proxy-file",
                    help="File of proxies (one per line) to rotate through when Cloudflare "
                         "blocks an exit IP. Defaults to proxies.txt if present.")
@@ -185,6 +228,7 @@ def parse_args(argv=None):
                    help="Do not prompt for / verify the VPN")
 
     # Maintenance
+    p.add_argument("--control-file", help=argparse.SUPPRESS)   # GUI pause/stop (FileRunControl)
     p.add_argument("--export-xlsx", action="store_true",
                    help="Regenerate results.xlsx from results.csv and exit")
 
@@ -342,6 +386,16 @@ def pacing_summary(settings) -> str:
     return "; ".join(parts)
 
 
+def proxy_quota_guidance() -> str:
+    """Pure: what to tell the operator when the proxy provider refuses for quota."""
+    return ("The proxy provider is refusing every connection because the plan's "
+            "bandwidth is used up (HTTP 402 \"Bandwidth limit reached\"). This is not "
+            "the target site and not a bad login: all proxies in proxies.txt share "
+            "that account, so switching between them cannot help. Top up or upgrade "
+            "the plan in the provider's dashboard (or put another provider's proxies "
+            "in proxies.txt), then run again — resume skips finished rows.")
+
+
 def rate_limit_guidance(expires_at=None, now=None, proxies_tried: int = 0,
                         site: str = "TruePeopleSearch") -> str:
     """Pure: what to tell the operator when TPS's rate limit follows the browser
@@ -432,6 +486,8 @@ async def _start_browser(pw, settings, control=None, check_solver=True):
     switching it means relaunching."""
     proxy_relay = None
     launch_settings = settings
+    logger.info(f"[CONNECTION] Trying {connection_route(settings)} — checking its IP…")
+    _set_console_title(settings, connection_route(settings))
     if settings.proxy_server and settings.proxy_username:
         proxy_relay = await start_proxy_relay(
             settings.proxy_server, settings.proxy_username, settings.proxy_password)
@@ -455,6 +511,8 @@ async def _start_browser(pw, settings, control=None, check_solver=True):
 
     page = await context.new_page()
     logger.info("[INIT] Opened new tab for scraping")
+    if settings.save_bandwidth:
+        await install_bandwidth_saver(page)
     for p in context.pages:
         if p != page and (p.url == "about:blank" or p.url.startswith("data:")):
             try:
@@ -464,6 +522,84 @@ async def _start_browser(pw, settings, control=None, check_solver=True):
     if launched and check_solver:
         await ensure_captcha_solver(context, page, settings, *launched, control=control)
     return browser, context, page, proxy_relay
+
+
+def connection_route(settings) -> str:
+    """Pure: which way requests leave, in words."""
+    if settings.proxy_server:
+        return f"proxy {settings.proxy_server}"
+    if settings.direct_connection:
+        return "your own IP (direct mode, no proxies)"
+    return "your own IP (no proxy set)"
+
+
+def connection_line(settings, ip) -> str:
+    """Pure: the '[CONNECTION]' text the GUI shows on screen."""
+    return f"Using IP {ip or 'unknown (IP check failed)'} — {connection_route(settings)}"
+
+
+def announce_connection(settings, ip):
+    """Log the connection in use (the GUI shows these lines on screen) and put it
+    in the console window's title, so it is visible without reading the log."""
+    text = connection_line(settings, ip)
+    logger.info(f"[CONNECTION] {text}")
+    _set_console_title(settings, text)
+
+
+def _set_console_title(settings, text):
+    """Show *text* in the console's title bar (no-op without a console, e.g. GUI)."""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        if k32.GetConsoleWindow():
+            tag = f"[{settings.scraper_profile}] " if settings.scraper_profile else ""
+            k32.SetConsoleTitleW(f"{tag}Scraper — {text}")
+    except Exception:
+        pass
+
+
+# Resource types nothing is read from. Scripts, stylesheets, documents and XHR
+# all still load, so pages and challenges behave exactly as before.
+SKIPPED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+# Never touched, whatever the type: the CAPTCHA widgets must render as normal.
+NEVER_SKIP_HOSTS = ("challenges.cloudflare.com", "hcaptcha.com", "recaptcha.net",
+                    "google.com/recaptcha", "gstatic.com/recaptcha", "nopecha")
+
+
+def should_skip_request(resource_type: str, url: str) -> bool:
+    """Pure: is this request one the bandwidth saver drops?"""
+    if resource_type not in SKIPPED_RESOURCE_TYPES:
+        return False
+    low = (url or "").lower()
+    return not low.startswith("data:") and not any(h in low for h in NEVER_SKIP_HOSTS)
+
+
+async def install_bandwidth_saver(page):
+    """Abort image/font/video requests in the scraping tab (see Settings.save_bandwidth)."""
+    async def _route(route):
+        req = route.request
+        try:
+            if should_skip_request(req.resource_type, req.url):
+                await route.abort()
+            else:
+                await route.continue_()
+        except Exception:
+            pass  # the page navigated away mid-request — nothing to do
+    try:
+        await page.route("**/*", _route)
+        logger.info("[INIT] Bandwidth saver on: images, fonts and video are not "
+                    "downloaded (--load-images to turn off)")
+    except Exception as e:
+        logger.warning(f"[INIT] Could not turn on the bandwidth saver: {e}")
+
+
+def format_traffic(total_bytes: int, rows: int = 0) -> str:
+    """Pure: '84.2 MB (1.7 MB per row)'."""
+    mb = total_bytes / 1_048_576
+    text = f"{mb:.1f} MB"
+    if rows:
+        text += f" ({mb / rows:.2f} MB per row)"
+    return text
 
 
 async def ensure_captcha_solver(context, page, settings, user_data_dir, profile_dir,
@@ -613,7 +749,10 @@ async def _run(settings, control=None):
     row_timers = []   # per-row RowTimer, so the run can report real speed
     # Proxy rotation list: used only when Cloudflare *blocks* an exit IP, which
     # no amount of CAPTCHA solving can fix.
-    proxy_candidates = read_proxy_file(settings.proxy_file)
+    proxy_candidates = [] if settings.direct_connection else read_proxy_file(settings.proxy_file)
+    if settings.direct_connection:
+        logger.info("[PROXY] Direct mode: proxies and proxy rotation are OFF — every "
+                    "request uses this computer's own IP (or its VPN).")
     tried_proxies = [settings.proxy_server] if settings.proxy_server else []
     if proxy_candidates:
         logger.info(f"[PROXY] {len(proxy_candidates)} proxy/proxies available for rotation "
@@ -632,6 +771,7 @@ async def _run(settings, control=None):
 
         search_mod = _get_search_module(settings.source)
         current_ip = await search_mod.log_public_ip(page, settings.proxy_server)
+        announce_connection(settings, current_ip)
 
         # A cf_clearance minted for a different exit IP is worse than none: the
         # mismatch reads as a bot signal and every navigation gets challenged.
@@ -646,6 +786,9 @@ async def _run(settings, control=None):
         blocked_abort = False   # set when every proxy is blocked; ends the run cleanly
         rate_limit_abort = False        # ...because TPS's rate limit follows the browser
         consecutive_rate_limits = 0     # proxies in a row refused by TPS's rate limit
+        traffic_before = 0              # proxy bytes from relays already replaced
+        proxy_quota_abort = False       # ...because the proxy plan's bandwidth ran out
+        bandwidth_refusals = 0          # proxies refused for the plan's bandwidth
         for idx, row in enumerate(rows, 1):
             # Honor GUI pause/stop at the (crash-safe) row boundary.
             if control is not None:
@@ -718,17 +861,44 @@ async def _run(settings, control=None):
                         # Cloudflare is refusing this exit IP outright (403 block
                         # page, no solvable widget) or TPS throttled it. Retrying
                         # from the same IP is pointless and prolongs it — switch IP.
+                        refusal = (proxy_relay.last_refusal
+                                   if proxy_broken and proxy_relay is not None else None)
+                        if refusal:
+                            logger.error(f"[ROW {idx}] Proxy {settings.proxy_server}: {refusal}")
+                            if "bandwidth is used up" in refusal:
+                                bandwidth_refusals += 1
+                        if bandwidth_refusals >= 2:
+                            # Same provider account behind every proxy: switching
+                            # through the rest only repeats the refusal.
+                            logger.error(f"[ROW {idx}] {proxy_quota_guidance()}")
+                            if settings.notify_on_captcha:
+                                from web_crawler import notify
+                                notify.toast("Run stopped: proxy bandwidth used up",
+                                             "Top up the proxy plan, then run again.")
+                            proxy_quota_abort = True
+                            blocked_abort = True
+                            break
                         candidate = next_proxy(proxy_candidates, tried_proxies,
                                                settings.proxy_server)
-                        if candidate is None:
+                        if candidate is None and settings.direct_connection:
+                            logger.error(f"[ROW {idx}] Your own IP was refused "
+                                         f"({'rate limit' if rate_limited else 'block'}) and direct "
+                                         f"mode never switches to a proxy — stopping the run so "
+                                         f"progress is kept. Turn direct mode off to rotate "
+                                         f"through proxies.txt, or wait and try later.")
+                        elif candidate is None:
                             logger.error(f"[ROW {idx}] {'This proxy is broken' if proxy_broken else 'IP is blocked'} "
                                          f"and no untried proxy is left — stopping the run so progress is kept.")
+                        if candidate is None:
                             logger.error(f"[ROW {idx}] {block_guidance(settings.source, settings.proxy_server, rate_limited)}")
                             rate_limit_abort = rate_limited
                             blocked_abort = True
                             break
+                        site_name = SITE_NAMES.get(settings.source, settings.source)
+                        why = (refusal.split(' (')[0] if refusal else 'proxy error: bad login or refused connection') if proxy_broken \
+                            else f'{site_name} rate limit' if rate_limited else 'Cloudflare block'
                         logger.warning(f"[ROW {idx}] This IP was refused "
-                                       f"({'proxy error: bad login or refused connection' if proxy_broken else 'TPS rate limit' if rate_limited else 'Cloudflare block'}) "
+                                       f"({why}) "
                                        f"— rotating to the next proxy and relaunching Chrome.")
                         tried_proxies.append(candidate)
                         server, user, password = parse_proxy(candidate)
@@ -738,10 +908,12 @@ async def _run(settings, control=None):
                         # relaunch kills the browser holding the old relay's
                         # tunnels open, so its shutdown can finish promptly.
                         old_relay = proxy_relay
+                        traffic_before += old_relay.bytes_relayed if old_relay is not None else 0
                         browser, context, page, proxy_relay = await _start_browser(
                             pw, settings, control, check_solver=False)
                         await _stop_relay(old_relay)
                         new_ip = await search_mod.log_public_ip(page, settings.proxy_server)
+                        announce_connection(settings, new_ip)
                         # The stored clearance belongs to the blocked IP — unless
                         # the new proxy exits from that same IP, in which case it
                         # was earned here and is kept.
@@ -773,6 +945,12 @@ async def _run(settings, control=None):
                         logger.info(f"[ROW {idx}] No results on the site — recording NOT_FOUND")
                         no_results = True
                         break
+                    elif data and isinstance(data, dict) and not has_contact_data(data):
+                        input_error = False
+                        logger.warning(f"[ROW {idx}] The profile for '{data.get('Agent Name', '')}' "
+                                       f"showed no phones, emails or address — the page was not "
+                                       f"read properly. Not saving it; retrying...")
+                        await asyncio.sleep(2)
                     elif data and isinstance(data, dict):
                         data["Input Row #"] = csv_row_num
                         data["Target Name"] = target_name
@@ -818,9 +996,13 @@ async def _run(settings, control=None):
             if blocked_abort:
                 stopped_early = True
                 if rate_limit_abort:
-                    logger.error(f"[STOP] Run stopped at row {idx} — TruePeopleSearch's rate "
+                    logger.error(f"[STOP] Run stopped at row {idx} — {SITE_NAMES.get(settings.source, settings.source)}'s rate "
                                  f"limit is on this browser (see above for when it should "
                                  f"lift). Progress up to here is saved; resume skips finished rows.")
+                elif proxy_quota_abort:
+                    logger.error(f"[STOP] Run stopped at row {idx} — the proxy plan's bandwidth "
+                                 f"is used up. Progress up to here is saved; resume skips "
+                                 f"finished rows once the plan is topped up.")
                 else:
                     logger.error(f"[STOP] Run stopped at row {idx} — Cloudflare is blocking every "
                                  f"available IP. Progress up to here is saved; re-run with a "
@@ -853,6 +1035,7 @@ async def _run(settings, control=None):
         # Do NOT close the browser — it's the user's personal Chrome.
         logger.info("[CLEANUP] Disconnecting from Chrome (browser stays open)")
 
+    proxy_bytes = traffic_before + (proxy_relay.bytes_relayed if proxy_relay is not None else 0)
     await _stop_relay(proxy_relay)
 
     # Export xlsx from the crash-safe CSV.
@@ -883,6 +1066,9 @@ async def _run(settings, control=None):
         if stats["captcha_total"]:
             logger.info(f"  CAPTCHA waiting:  {format_duration(stats['captcha_total'])} "
                         f"(time spent waiting for a human — not scraper speed)")
+    if proxy_bytes:
+        logger.info(f"  Proxy traffic:    {format_traffic(proxy_bytes, processed)} — "
+                    f"what the proxy plan is billed")
     logger.info(f"  Output saved to:  {settings.output_csv}")
     logger.info("=" * 60)
 
@@ -988,8 +1174,9 @@ def main(argv=None):
                      "Use --skip-vpn-check to bypass, or --set-baseline first.")
         return
 
+    control = FileRunControl(args.control_file) if args.control_file else None
     try:
-        asyncio.run(_run(settings))
+        asyncio.run(_run(settings, control))
     except KeyboardInterrupt:
         logger.warning("\n[INIT] Interrupted by user. Progress is saved in results.csv — "
                        "re-run to auto-resume.")

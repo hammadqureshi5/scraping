@@ -23,6 +23,12 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# Every helper program (PowerShell, taskkill) starts without a window. From a
+# terminal they would borrow its console, but a scraper started by the GUI has
+# no console, so Windows opened a new PowerShell window for EACH call — and the
+# Chrome process check runs up to ten times per relaunch: windows kept popping up.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # Common fixed install locations, tried before the registry / PATH.
 _COMMON_CHROME_PATHS = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -270,7 +276,7 @@ def _chrome_processes():
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
         )
     except Exception as e:  # pragma: no cover - subprocess/platform issues
         logger.debug(f"[CHROME] process query failed: {e}")
@@ -307,7 +313,7 @@ def kill_project_chrome(user_data_dir):
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
             )
         except Exception as e:
             logger.debug(f"[CHROME] taskkill PID {pid} note: {e}")
@@ -460,8 +466,8 @@ def launch_chrome_with_profile(settings):
     ps_cmd = (f"Start-Process -FilePath {_ps_quote(chrome_exe)} "
               f"-ArgumentList {ps_argument_list(chrome_args_list)}")
     subprocess.run(
-        ["powershell", "-Command", ps_cmd],
-        capture_output=True, text=True, timeout=10,
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
     )
     logger.info("[CHROME] Chrome launch command sent, waiting for CDP ready...")
 

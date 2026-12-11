@@ -46,7 +46,7 @@ install) or the `tps-scraper` entry point (after `pip install .`).
 - `extractor.py` — profile-page parsing (JSON-LD first, HTML fallback).
 - `records.py` — `OUTPUT_FIELDNAMES` (canonical output column order), `STATUS_*`, `make_status_record`, `display_record`, and the pure `score_name_match`.
 - `storage.py` — input CSV reading, results CSV read/write (resume), and `export_xlsx`.
-- `gui.py` — optional Tkinter front-end (`tps-scraper-gui` entry point) that collects the input file, row range, proxy, and profile, persists them to `.gui_prefs.json`, and runs the exact `cli._run` pipeline on a worker thread; the CLI stays the source of truth.
+- `gui.py` — Tkinter front-end (`tps-scraper-gui`, `run_gui.bat`) that runs **several scraper profiles at once**. Every CLI option is reachable; each scraper it starts is its own process running the exact CLI (see "The GUI" below), so the CLI stays the source of truth.
 
 Tests live in `tests/` (pytest + pytest-asyncio); `tests/conftest.py` has a `FakePage` for the async page helpers. A standalone Chrome diagnostic is `tools/test_chrome_diag.py` (not a pytest).
 
@@ -134,6 +134,42 @@ Measured 2026-12-09: one `proxies.txt` entry (191.96.254.138:6185) answered 407 
 its credentials, and the run marked 92 rows FAILED in a row instead of moving on.
 `tools/proxy_check.py` finds such entries without touching a target site.
 
+### Proxy bandwidth, refusal reasons, and the popping PowerShell windows (2026-12-11)
+
+- **"FPS unreachable after 60–70 rows" was the proxy plan, not the site.** Every
+  proxy answered `402 Payment Required`, `X-Webshare-Reason: bandwidthlimit`,
+  "Bandwidth limit reached" — the provider bills by the GB and the plan was used
+  up. Chrome only shows that as `ERR_TUNNEL_CONNECTION_FAILED` ("This site can't
+  be reached"), which the log called "bad login or refused connection". The relay
+  now reads the upstream's first answer (`proxy_auth.describe_proxy_refusal`,
+  pure) and keeps it as `relay.last_refusal`; `cli` logs it, and after 2
+  bandwidth refusals stops with `proxy_quota_guidance` (all proxies share one
+  account, so rotating through the rest is pointless).
+- **Bandwidth saver** (`Settings.save_bandwidth`, default on, `--load-images` /
+  `WEB_CRAWLER_SAVE_BANDWIDTH=0` off; GUI "Save proxy bandwidth"):
+  `install_bandwidth_saver` aborts image/media/font requests in the scraping tab
+  (`should_skip_request`, pure), never on CAPTCHA hosts. The relay counts bytes
+  (`relay.bytes_relayed`) and the run summary prints "Proxy traffic: … MB per row".
+- **PowerShell windows popping up**: a scraper started by the GUI has no console,
+  so every `subprocess` call to PowerShell/taskkill (Chrome process scan — up to
+  ten per relaunch —, launch, toast) opened its own window. All of them pass
+  `CREATE_NO_WINDOW` now (`chrome.NO_WINDOW`); a test fails if one doesn't.
+- **Direct mode** (`--direct`, `WEB_CRAWLER_DIRECT=1`, GUI "Use my own IP"):
+  `load_settings` blanks the proxy *after* the scraper profile's start_proxy is
+  applied, and `_run` loads no rotation list, so every request uses the
+  machine's own IP/VPN; a block or rate limit stops the run (nothing to switch
+  to). Measured 2026-12-11: Cloudflare hard-blocks the home IP on FPS.
+- **The connection in use is shown on screen**, in both modes: every Chrome
+  start logs `[CONNECTION] Trying <route> — checking its IP…`, then
+  `[CONNECTION] Using IP <ip> — <route>` (`cli.connection_route` /
+  `connection_line`, pure). The GUI parses those lines
+  (`gui.connection_from_line`) into a bold line on the scraper's tab and the
+  profiles table's "Connection now" column; a console run also gets it in the
+  window title. Verified with the real window driving a real p3 run.
+- **Cyber**: Cloudflare answers its results pages with a hard 403 block on every
+  datacenter proxy in proxies.txt (measured 2026-12-09, all of them). No code
+  change gets past an IP block; it needs residential IPs.
+
 ### FastPeopleSearch (`--source fps`)
 
 Verified live 2026-12-09 (`tools/dump_search_form.py --source fps` + live
@@ -161,8 +197,26 @@ pause-on-CAPTCHA policy and the rate-limit stop.
   already the client's format with full legal carriers ("New Cingular Wireless
   PCS LLC - GA"), plus a "First Reported" line per phone that
   `parse_phone_details` skips (it used to be taken as the carrier).
+- **Emails** are read from `#email_section h3` in the DOM *and* from the text
+  (`merge_emails`); `parse_email_section` honours every "Email Addresses"
+  heading, not only the first.
+- **A name-only profile is never SUCCESS** (2026-12-11: three rows had been
+  saved with a name and nothing else). `records.has_contact_data` (phone, email
+  or address) gates the save in `cli` for every source; FPS first waits for
+  `#phone_number_section`/`#email_section` and reads again, then saves the page
+  to `debug_pages/` (gitignored, PII) and the attempt counts as failed.
 
 ### Cyber results & detail pages
+
+**Dec 2026 (verified live, direct IP):** each `a.phone` sits in an `h3` followed
+by a `<p>` with `span.phone-type`, `span.carrier` (full legal name) and
+`span.last-reported` ("Last reported in November of 2026") — the client's
+block format, built by the pure `cyber_phone_entries` (link `title` as
+fallback). Emails are **no longer `a.email` links**: plain `span.d-inline`
+items after the "Email Addresses" h2, read by `_EMAILS_JS` + `cyber_emails`
+(before this every cyber row saved phones only). Agent Address is now the
+current address only, like the other sites. The home IP is not blocked on
+cyber (2 rows, no CAPTCHA), unlike FPS.
 
 - **Person card**: `.card.card-hover` that contains a VIEW DETAILS button. Both
   halves of that filter matter — the *first* `.card.card-hover` on the page is the
@@ -393,6 +447,49 @@ Two things had to change for them to coexist:
   the lock in 60s goes to the timestamped backup copy rather than being lost.
   Tested with three processes saving 75 rows concurrently.
 
+### The GUI: one process per scraper (Dec 2026)
+
+`gui.py` shows a profiles table (default + profiles.json: port, start proxy,
+NopeCHA installed?, live status) with Add / Edit / Remove (`profiles.save_profile`
+/ `remove_profile`; remove keeps the browser folder) and Install NopeCHA
+(`--setup-profile`); a Run-settings form covering every CLI flag, remembered
+per profile in `.gui_prefs.json`; Tools (Export xlsx, Open results, Set VPN
+baseline, Check proxies); and one tab per running scraper with its live output
+and Pause / Stop after this row / Force stop / Open log.
+
+- **Each scraper is a subprocess** (`gui.Worker`): `worker_command()` is
+  `python -u -m web_crawler` from source, or `TPS-Scraper.exe --cli` when
+  frozen (`run_scraper.py` dispatches `--cli` to `cli.main`). Flags come from the
+  pure `build_cli_args(form, profile, control_file)` — unit-tested by feeding a
+  fully-filled form through the real `cli.parse_args`.
+- **Pause / stop** go through a control file (`.gui_control/*.ctl`, gitignored)
+  passed as the hidden `--control-file`; `cli.FileRunControl` reads `pause` /
+  `stop` / `run` at each row boundary, exactly where the in-process RunControl
+  did. Force stop = `taskkill /T` on the process + `kill_project_chrome` for
+  that profile (Chrome is launched detached, so it isn't in the process tree).
+- **VPN**: the CLI's VPN gate and `--set-baseline` wait for Enter on a terminal,
+  so the GUI checks the VPN itself (and refuses to start with "Require VPN" if
+  it isn't on) and always passes `--skip-vpn-check`; Set baseline uses
+  `vpn.get_public_ip/write_baseline` after a dialog.
+- **Before starting**, the pure `validate_form` refuses bad numbers, a missing
+  input file, a profile that is already running, and a row range that overlaps
+  a running scraper on the same input + results files (`ranges_overlap`).
+- **Look** (Dec 2026 redesign): `apply_theme` puts a flat light palette (`gui.C`)
+  on ttk's `clam` engine — dark header with live counts (running / saved / found,
+  from `results_summary`) and the tools as buttons; white "cards" (`_card`); the
+  run settings as tabs (Rows & files / Connection / Speed / Advanced — `self.adv`
+  is the Advanced tab, `_toggle_advanced` selects it); each scraper's tab has a
+  state pill (`state_style`), the connection line, a progress bar and found /
+  not-found / failed counts parsed from the CLI's own log wording
+  (`update_run_stats`, pure), and a dark log with colour by line (`log_tag`).
+  `main()` sets per-monitor DPI awareness so text is crisp at 125–150%.
+  Screenshots of a hidden/locked desktop come out black with ImageGrab; capture
+  the window with `PrintWindow` instead.
+- Tested end to end with the real window driving dummy worker processes (25
+  checks: two at once, refusals, pause/resume, stop, force stop, per-profile
+  memory, add/edit/remove, setup, export), and a real CLI run for p3 that
+  stopped via the control file ("Stopped by user after 0 row(s)").
+
 ### Chrome profile resolution
 
 `Settings.profile_dir` names a profile *inside* `user_data_dir`. Chrome silently
@@ -456,7 +553,8 @@ legal entities, so it cannot be converted. When the sheet is written, saved
 blocks are re-parsed and rebuilt (`_as_phone_blocks`), so older rows read the
 same as new ones. The "Results" header is bold on cyan, like the client's sheet;
 Agent Name / Agent Address are filled on purpose (the client chose that, to
-spot wrong-person matches).
+spot wrong-person matches). Email is one address per line in the cell, as
+in the client's own cells (`storage.as_email_lines`); results.csv keeps " | ".
 
 `records.parse_phone_details` reads it from the profile's visible text (it
 stops at the first line no phone block can hold, so the next section is never

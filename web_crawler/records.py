@@ -223,6 +223,15 @@ def _is_valid_record(result: dict) -> bool:
                 or result.get("Phone Numbers", "").strip())
 
 
+def has_contact_data(record: dict) -> bool:
+    """Pure: does a scraped profile carry anything the client can use — a phone,
+    an email or an address? A record with only a name means the profile page was
+    not really read (still rendering, an interstitial, a removed record), and
+    saving it as SUCCESS hides a row that needs scraping again."""
+    return any((record.get(k) or "").strip() for k in
+               ("Phone Numbers", "Emails", "Agent Address", "Mailing Address"))
+
+
 def score_name_match(target_name: str, candidate_name: str) -> float:
     """Blended name-similarity score in [0.0, 1.0] used to pick the best result
     card. Combines a difflib sequence ratio with a word-overlap ratio so that a

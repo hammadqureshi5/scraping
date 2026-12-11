@@ -136,6 +136,26 @@ Three scraper profiles are ready: **p1**, **p2**, **p3**. Each has its own Chrom
 window, its own log file (`scraper_p1.log` …) and starts on its own proxy. All of
 them save into the same `results.csv`, safely.
 
+**With the window (`run_gui.bat`):**
+
+1. In **Scraper profiles**, select a profile. If its NopeCHA column says
+   *not installed*, press **Install NopeCHA** and click *Add to Chrome* in the
+   window that opens (once per profile).
+2. Fill **Run settings** — site, rows *start* / *end*, and anything else — and
+   press **Start scraper for selected profile**. A tab opens below with its
+   live progress.
+3. Select the next profile, give it **different rows**, press Start again.
+   The window refuses overlapping rows or the same profile twice.
+4. Each tab has **Pause**, **Stop after this row** (clean) and **Force stop**.
+   Settings are remembered per profile. **Add profile…** creates more.
+5. The green line at the top of each tab (and the **Connection now** column)
+   shows which IP that scraper is using right now — the proxy, or your own IP.
+   Tick **Use my own IP (no proxies, no rotation)** to skip proxies completely
+   (same as `--direct` on the command line); the run then stops if the site
+   blocks your IP, since there is nothing to switch to.
+
+**With commands:**
+
 1. **Once per profile**, install the CAPTCHA solver — a Chrome window opens on the
    NopeCHA page; click **Add to Chrome**:
    ```

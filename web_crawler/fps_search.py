@@ -21,7 +21,11 @@ the site's own markup lives here, all of it verified against the live site
 - Profile: see ``fps_extractor``.
 """
 
+import asyncio
 import logging
+import os
+import re
+import time
 
 from web_crawler.browser_search import (
     _CLICK_FALLBACK_WAIT, blocked_because_rate_limited, is_cloudflare_challenge,
@@ -35,7 +39,8 @@ from web_crawler.form_input import (
 )
 from web_crawler.fps_extractor import extract_fps_profile
 from web_crawler.records import (
-    STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, has_no_results_marker, score_name_match,
+    STATUS_LOW_CONFIDENCE, STATUS_SUCCESS, has_contact_data, has_no_results_marker,
+    score_name_match,
 )
 from web_crawler.timing import (
     PHASE_EXTRACT, PHASE_FORM, PHASE_NAVIGATE, PHASE_RESULTS, PHASE_SUBMIT, RowTimer,
@@ -54,6 +59,11 @@ PERSON_CARD_SELECTOR = '.card:has(a.link-to-details)'
 CARD_NAME_SELECTOR = 'span.larger'
 CARD_LINK_SELECTOR = 'a.link-to-details'
 DETAIL_READY_SELECTOR = 'h1'
+# The profile's contact sections; the page is only worth reading once one exists.
+DETAIL_CONTENT_SELECTOR = ('#phone_number_section, #email_section, '
+                           'script[type="application/ld+json"]')
+# Where a profile that could not be read is saved, for diagnosis (gitignored: PII).
+DEBUG_DIR = "debug_pages"
 
 # Empty result sets. Matched as stand-alone phrases (records.has_no_results_marker)
 # so "10 FREE public property records found" never reads as "0 … found".
@@ -271,8 +281,42 @@ async def process_results_page(page, target_name, settings, row_label: str = "",
     if timer is not None:
         timer.enter(PHASE_EXTRACT)
     data = await extract_fps_profile(page)
+    if isinstance(data, dict) and not has_contact_data(data):
+        # Only a name came back: the contact sections had not rendered yet, or
+        # this is not the profile itself. Give it a moment and read again.
+        logger.info("[EXTRACT] Profile shows a name only — waiting for its contact "
+                    "sections and reading it again")
+        await wait_for_any(page, DETAIL_CONTENT_SELECTOR, timeout=8000)
+        await asyncio.sleep(2)
+        data = await extract_fps_profile(page)
+        if isinstance(data, dict) and not has_contact_data(data):
+            await save_debug_page(page, row_label or target_name)
     if isinstance(data, dict):
         data["Match Score"] = f"{best_score:.2f}"
         data["Status"] = (STATUS_SUCCESS if best_score >= settings.min_match_score
                           else STATUS_LOW_CONFIDENCE)
     return data
+
+
+def debug_file_stem(label: str, when: float = None) -> str:
+    """Pure: a filesystem-safe name for a saved debug page."""
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(when or time.time()))
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", label or "page").strip("_")[:60] or "page"
+    return f"{stamp}_{safe}"
+
+
+async def save_debug_page(page, label: str) -> None:
+    """Keep the page that could not be read (URL, title, text and HTML), so the
+    cause can be seen afterwards instead of guessed."""
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        stem = os.path.join(DEBUG_DIR, debug_file_stem(label))
+        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        with open(stem + ".txt", "w", encoding="utf-8") as fh:
+            fh.write(f"URL: {page.url}\nTitle: {await page.title()}\n\n{text}")
+        with open(stem + ".html", "w", encoding="utf-8") as fh:
+            fh.write(await page.content())
+        logger.warning(f"[EXTRACT] The profile page had no phones, emails or address — "
+                       f"saved it as {stem}.html/.txt ({page.url})")
+    except Exception as e:
+        logger.warning(f"[EXTRACT] Could not save the unreadable profile page: {e}")

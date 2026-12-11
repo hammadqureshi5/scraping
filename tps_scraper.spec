@@ -34,6 +34,16 @@ hiddenimports += [
     "web_crawler.storage",
     "web_crawler.config",
     "web_crawler.proxy_auth",
+    "web_crawler.challenge",
+    "web_crawler.cyber_search",
+    "web_crawler.cyber_extractor",
+    "web_crawler.fps_search",
+    "web_crawler.fps_extractor",
+    "web_crawler.form_fill",
+    "web_crawler.form_input",
+    "web_crawler.notify",
+    "web_crawler.profiles",
+    "web_crawler.timing",
 ]
 
 a = Analysis(

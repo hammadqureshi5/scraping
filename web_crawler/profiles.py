@@ -129,6 +129,58 @@ def ensure_profile(name: str, path: str) -> tuple:
     return profiles, True
 
 
+def _read_file(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_file(path: str, data: dict):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def save_profile(path: str, name: str, cdp_port: int, start_proxy: str = "") -> dict:
+    """Add or update profile *name* (the GUI's Add / Edit). Validates the whole
+    set before writing, so a clash with another profile's port is refused.
+    *start_proxy* is reduced to its bare host:port — never a password."""
+    from web_crawler.config import parse_proxy
+
+    data = _read_file(path)
+    profiles = dict(data.get("profiles") or {})
+    spec = dict(profiles.get(name) or {})
+    spec["cdp_port"] = int(cdp_port)
+    host = parse_proxy(start_proxy)[0] if (start_proxy or "").strip() else ""
+    if host:
+        spec["start_proxy"] = host
+    else:
+        spec.pop("start_proxy", None)
+    profiles[name] = spec
+    if not PROFILE_NAME_RE.match(name or ""):
+        raise ValueError(f"profile name {name!r} may only use letters, digits, - and _")
+    problems = validate_profiles(profiles)
+    if problems:
+        raise ValueError("; ".join(problems))
+    data["profiles"] = profiles
+    _write_file(path, data)
+    return profiles
+
+
+def remove_profile(path: str, name: str) -> dict:
+    """Take *name* out of profiles.json. Its browser folder is left on disk
+    (NopeCHA, cookies), so re-adding the same name picks it up again."""
+    data = _read_file(path)
+    profiles = dict(data.get("profiles") or {})
+    profiles.pop(name, None)
+    data["profiles"] = profiles
+    _write_file(path, data)
+    return profiles
+
+
 def proxy_line_for(host_port: str, proxy_lines) -> str:
     """Pure: the full proxies.txt line (with credentials) for *host_port*, or
     *host_port* itself when the list has no such entry."""

@@ -463,7 +463,8 @@ _STATUS_STYLE = {
 # The client keeps one sheet: their input columns (Name, Addresse, City, …,
 # PH NO, Email, Agent Name, Agent Address) with the contact columns filled in —
 # phones as multi-line blocks (number / type / carrier / "Last reported in …"),
-# emails " | "-joined, and "not found" in PH NO when the site has nobody.
+# one email per line (as the client's own cells have them), and "not found" in
+# PH NO when the site has nobody.
 NOT_FOUND_TEXT = "not found"
 _FILLED_STATUSES = {"SUCCESS", "LOW_CONFIDENCE"}
 
@@ -501,6 +502,14 @@ def _as_phone_blocks(value: str) -> str:
         if entries:
             return format_phone_blocks(entries)
     return value
+
+
+def as_email_lines(value: str) -> str:
+    """Pure: results.csv keeps emails " | "-joined; the client's sheet has one
+    email per line in the cell."""
+    value = (value or "").replace("\r\n", "\n")
+    parts = [p.strip() for chunk in value.split("\n") for p in chunk.split("|")]
+    return "\n".join(p for p in parts if p)
 
 
 def build_client_rows(input_rows: list, results: list):
@@ -550,7 +559,7 @@ def build_client_rows(input_rows: list, results: list):
         status = (rec.get("Status") or "").strip() if rec else ""
         if rec and status in _FILLED_STATUSES:
             out[cols["phone"]] = _as_phone_blocks(rec.get("Phone Numbers", ""))
-            out[cols["email"]] = (rec.get("Emails") or "").strip()
+            out[cols["email"]] = as_email_lines(rec.get("Emails"))
             out[cols["agent_name"]] = (rec.get("Agent Name") or "").strip()
             out[cols["agent_address"]] = (rec.get("Agent Address") or "").strip()
         elif rec and status == "NOT_FOUND":

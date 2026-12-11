@@ -1,14 +1,20 @@
 # ============================================================
-# run_scraper.py — PyInstaller entry point for the .exe
+# run_scraper.py - PyInstaller entry point for the .exe
 # ============================================================
 """Single entry point bundled into TPS-Scraper.exe.
 
-It just launches the Tkinter GUI (web_crawler.gui.main), which drives the exact
-same run pipeline (cli._run) as `python -m web_crawler` — so the packaged app
-behaves identically to the command line, only with a window instead of flags.
+- No arguments: open the GUI (web_crawler.gui.main).
+- ``--cli <flags>``: run one scraper exactly like ``python -m web_crawler
+  <flags>``. The GUI starts each scraper profile this way, as its own process,
+  because a packaged .exe has no separate Python to run ``-m web_crawler``.
 """
 
-from web_crawler.gui import main
+import sys
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--cli":
+        from web_crawler.cli import main as cli_main
+        cli_main(sys.argv[2:])
+    else:
+        from web_crawler.gui import main
+        main()

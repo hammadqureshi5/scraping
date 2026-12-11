@@ -51,17 +51,35 @@ def parse_email_section(text: str) -> list:
     out, seen, inside = [], set(), False
     for ln in lines:
         low = ln.lower()
+        if low in ("email addresses", "email address", "emails"):
+            # Every such heading, not only the first: a page that names the
+            # section earlier (a jump menu, a summary line) would otherwise end
+            # the scan before the real list and lose every email.
+            inside = True
+            continue
         if not inside:
-            if low in ("email addresses", "email address", "emails"):
-                inside = True
             continue
         if not ln or low.startswith("for "):
             continue
         if not _EMAIL_RE.match(ln):
-            break
+            inside = False
+            continue
         if low not in seen and not _is_site_email(ln):
             seen.add(low)
             out.append(ln)
+    return out
+
+
+def merge_emails(*lists) -> list:
+    """Pure: valid, de-duplicated (case-insensitive) emails from several sources,
+    first-seen order, the site's own addresses dropped."""
+    out, seen = [], set()
+    for lst in lists:
+        for e in lst or []:
+            e = (e or "").strip()
+            if e and _EMAIL_RE.match(e) and e.lower() not in seen and not _is_site_email(e):
+                seen.add(e.lower())
+                out.append(e)
     return out
 
 
@@ -81,9 +99,13 @@ def _find_person(blocks):
     return None
 
 
-def fps_person_record(jsonld_blocks, page_text: str, h1: str = "") -> dict | None:
+def fps_person_record(jsonld_blocks, page_text: str, h1: str = "",
+                      dom_emails=None) -> dict | None:
     """Pure: build our output record from a profile's JSON-LD blocks (raw strings
-    or parsed) and its visible text. Returns None when no person is identified."""
+    or parsed) and its visible text. *dom_emails* are the addresses read straight
+    from the page's email section (``#email_section h3``), which does not depend
+    on how the browser lays the two-column list out as text. Returns None when
+    no person is identified."""
     person = _find_person(jsonld_blocks) or {}
     result = {
         "Agent Name": "", "Mailing Address": "", "Mailing City": "",
@@ -119,7 +141,7 @@ def fps_person_record(jsonld_blocks, page_text: str, h1: str = "") -> dict | Non
     merged = merge_phone_details([p for p in phones if isinstance(p, str)],
                                  parse_phone_details(page_text))
     result["Phone Numbers"] = format_phone_blocks(merged)
-    result["Emails"] = " | ".join(parse_email_section(page_text))
+    result["Emails"] = " | ".join(merge_emails(dom_emails, parse_email_section(page_text)))
 
     if not _is_valid_record(result):
         return None
@@ -130,6 +152,7 @@ _PAGE_JS = r"""() => ({
   jsonld: [...document.querySelectorAll('script[type="application/ld+json"]')].map(s => s.textContent),
   text: document.body ? document.body.innerText : '',
   h1: (document.querySelector('h1') || {}).innerText || '',
+  emails: [...document.querySelectorAll('#email_section h3')].map(h => (h.innerText || '').trim()),
 })"""
 
 
@@ -140,7 +163,8 @@ async def extract_fps_profile(page) -> dict | None:
     except Exception as e:
         logger.error(f"[EXTRACT] Could not read the profile page: {e}")
         return None
-    record = fps_person_record(raw.get("jsonld"), raw.get("text", ""), raw.get("h1", ""))
+    record = fps_person_record(raw.get("jsonld"), raw.get("text", ""), raw.get("h1", ""),
+                               raw.get("emails"))
     if record is None:
         logger.info("[EXTRACT] No person found on this page — discarding")
         return None

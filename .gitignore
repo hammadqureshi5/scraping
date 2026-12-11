@@ -27,6 +27,8 @@ results_*.xlsx
 
 # GUI remembered preferences (may contain proxy)
 .gui_prefs.json
+# Pause/stop control files the GUI hands to running scrapers
+.gui_control/
 
 # Dedicated Chrome profile for the scraper (extensions, cookies, cache)
 .chrome-profile/
@@ -46,3 +48,6 @@ Thumbs.db
 
 # Office lock / temp files
 ~$*
+
+# Profile pages the scraper could not read (saved for diagnosis; contain PII)
+debug_pages/

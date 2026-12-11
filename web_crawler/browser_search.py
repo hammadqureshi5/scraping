@@ -333,6 +333,16 @@ async def is_blocked_or_soft_blocked(page) -> bool:
     return is_soft_block(state, probe.get("head", ""))
 
 
+def site_check_hint(source: str) -> str:
+    """Pure: what the operator has to do on a site's own check page (TPS's
+    /more/check, FPS's /bot-check) — named for the site actually being scraped."""
+    if (source or "").lower() in ("fps", "fastpeoplesearch"):
+        return ("FastPeopleSearch's own check: complete what it asks for in the "
+                "Chrome window (NopeCHA may not solve it).")
+    return ("TruePeopleSearch's own check: tap the shapes it asks for "
+            "(step 2 is a picture puzzle NopeCHA cannot solve).")
+
+
 async def wait_until_captcha_solved(page, settings, row_label: str = "",
                                     timer=None, source: str = "truepeoplesearch") -> bool:
     """Hold the run until the CAPTCHA is actually solved — notifying the operator.
@@ -358,8 +368,7 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
     site_check = is_site_check(url=getattr(page, "url", "") or "")
     await notify.captcha_detected(
         page, row_label, source,
-        hint=("TruePeopleSearch's own check: tap the shapes it asks for "
-              "(step 2 is a picture puzzle NopeCHA cannot solve)." if site_check else ""))
+        hint=site_check_hint(source) if site_check else "")
     if unlimited:
         logger.warning("[CAPTCHA] Waiting indefinitely — the run will not move on "
                        "until this is solved.")
@@ -401,8 +410,8 @@ async def wait_until_captcha_solved(page, settings, row_label: str = "",
                 # wait (not a re-issue) — tell the operator what this one needs.
                 site_check = True
                 was_clearing = False
-                logger.warning("[CAPTCHA] Now on TruePeopleSearch's own check page — "
-                               "tap the shapes it asks for in the Chrome window.")
+                logger.warning(f"[CAPTCHA] Now on the site's own check page — "
+                               f"{site_check_hint(source)}")
             elif state == CHALLENGE and was_clearing:
                 # It looked solved and the challenge is back. On a datacenter IP
                 # Cloudflare routinely does this once or twice before passing

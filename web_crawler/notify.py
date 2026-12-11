@@ -69,7 +69,8 @@ def toast(title: str, body: str, app: str = "TPS Scraper") -> bool:
                               app=_sanitize(app))
     try:
         subprocess.Popen([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return True
     except Exception as e:
         logger.debug(f"[NOTIFY] Toast failed: {e}")

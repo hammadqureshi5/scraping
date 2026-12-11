@@ -30,6 +30,10 @@ import json
 import logging
 import re
 
+from web_crawler.records import (
+    _digits, format_phone_blocks, normalize_last_reported, normalize_phone_type,
+)
+
 logger = logging.getLogger(__name__)
 
 # Detail-page selectors (see the module docstring).
@@ -48,6 +52,85 @@ _CITY_STATE_ZIP = re.compile(
 )
 
 _MAX_ITEMS = 15  # cap on phones/emails/addresses joined into one cell
+
+# Every phone with the detail lines the profile prints under it (verified live
+# 2026-12-11): <h3><a class="phone">(254) 396-7944</a></h3> followed by
+# <p><span class="phone-type">Wireless</span><span class="carrier">New Cingular
+# Wireless PCS LLC - IL</span><span class="last-reported">Last reported in
+# November of 2026</span></p> - already the client's sheet wording. The link's
+# title, "(Wireless - New Cingular Wireless PCS LLC - IL)", is the fallback.
+_PHONES_JS = r"""() => [...document.querySelectorAll('a.phone')].map(a => {
+  const h = a.closest('h3, h4') || a.parentElement;
+  const p = h ? h.nextElementSibling : null;
+  const pick = sel => (p && p.querySelector(sel) ? p.querySelector(sel).innerText.trim() : '');
+  return {number: (a.innerText || '').trim(), title: a.getAttribute('title') || '',
+          type: pick('.phone-type'), carrier: pick('.carrier'),
+          last_reported: pick('.last-reported')};
+})"""
+# Emails (verified live 2026-12-11) are no longer a.email links: the "Email
+# Addresses" h2 is followed by plain <span class="d-inline"> items separated by
+# "|" spans. Read the text of the block that holds that heading.
+_EMAILS_JS = r"""() => {
+  const out = [...document.querySelectorAll('a.email')].map(a => (a.innerText || '').trim());
+  for (const h of document.querySelectorAll('h2, h3, h4')) {
+    if (/^\s*email addresses?\s*$/i.test(h.innerText || '')) {
+      out.push((h.parentElement || h).innerText || '');
+    }
+  }
+  return out;
+}"""
+_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def cyber_emails(chunks) -> list:
+    """Pure: every email address in the texts read from the page (link texts and
+    the "Email Addresses" block), first-seen order, case-insensitive de-dup."""
+    out, seen = [], set()
+    for chunk in chunks or []:
+        for e in _EMAIL_IN_TEXT.findall(chunk or ""):
+            e = e.strip(".")
+            if e.lower() not in seen:
+                seen.add(e.lower())
+                out.append(e)
+    return out
+
+
+_TITLE_DETAIL = re.compile(r"\((?P<type>[^()]*?)\s+-\s+(?P<carrier>.+)\)\s*$")
+
+
+def cyber_phone_entries(raw) -> list:
+    """Pure: the phones read off a cyber profile -> entries for
+    :func:`records.format_phone_blocks` (number / type / carrier / "Last
+    reported in ..."), page order, one per number. Missing detail lines are
+    taken from the link title when it has them; a bare number is still kept."""
+    out, seen = [], set()
+    for item in raw or []:
+        if isinstance(item, str):
+            item = {"number": item}
+        number = clean_text(item.get("number", ""))
+        key = _digits(number)
+        if not number or not key or key in seen:
+            continue
+        seen.add(key)
+        ptype = clean_text(item.get("type", ""))
+        carrier = clean_text(item.get("carrier", ""))
+        if not (ptype and carrier):
+            m = _TITLE_DETAIL.search(item.get("title", "") or "")
+            if m:
+                ptype = ptype or clean_text(m.group("type"))
+                carrier = carrier or clean_text(m.group("carrier"))
+        entry = {"number": number}
+        if ptype:
+            entry["type"] = normalize_phone_type(ptype)
+        if carrier:
+            entry["carrier"] = carrier
+        last = clean_text(item.get("last_reported", ""))
+        if last:
+            entry["last_reported"] = normalize_last_reported(last)
+        out.append(entry)
+        if len(out) >= _MAX_ITEMS * 2:
+            break
+    return out
 
 
 def _empty_result() -> dict:
@@ -259,9 +342,19 @@ async def extract_from_html(page) -> dict | None:
             heading = await _texts(page, "h1", limit=1)
             result["Agent Name"] = strip_age(heading[0]) if heading else ""
 
-        result["Phone Numbers"] = " | ".join(await _texts(page, PHONE_SELECTOR))
-        result["Emails"] = " | ".join(
-            e for e in await _texts(page, EMAIL_SELECTOR) if "@" in e)
+        try:
+            raw_phones = await page.evaluate(_PHONES_JS)
+        except Exception as e:
+            logger.debug(f"[EXTRACT] Phone details not readable: {e}")
+            raw_phones = await _texts(page, PHONE_SELECTOR)
+        phones = cyber_phone_entries(raw_phones)
+        result["Phone Numbers"] = format_phone_blocks(phones)
+        try:
+            email_chunks = await page.evaluate(_EMAILS_JS)
+        except Exception as e:
+            logger.debug(f"[EXTRACT] Emails not readable: {e}")
+            email_chunks = await _texts(page, EMAIL_SELECTOR)
+        result["Emails"] = " | ".join(cyber_emails(email_chunks))
 
         # Current address: two span.d-block lines inside a.address-current.
         try:
@@ -278,24 +371,21 @@ async def extract_from_html(page) -> dict | None:
         except Exception as e:
             logger.debug(f"[EXTRACT] Current address not readable: {e}")
 
-        # Agent Address: the current address first, then the address history, so
-        # the column shows every address on record for the person.
-        history = []
-        current_full = ", ".join(
-            p for p in (result["Mailing Address"],
-                        f"{result['Mailing City']}, {result['Mailing State']} "
-                        f"{result['Mailing Zip']}".strip()) if p.strip(" ,"))
-        if current_full.strip(" ,"):
-            history.append(" ".join(current_full.split()))
-        for previous in await _address_texts(page, PREVIOUS_ADDRESS_SELECTOR):
-            if previous not in history:
-                history.append(previous)
-        result["Agent Address"] = " | ".join(history[:_MAX_ITEMS])
+        # Agent Address: the current address, written like the other sites'
+        # ("4109 Tulane St, Flower Mound, TX, 75022") - the client's sheet holds
+        # one address there. Fall back to the first address on record.
+        parts = [result["Mailing Address"], result["Mailing City"],
+                 result["Mailing State"], result["Mailing Zip"]]
+        result["Agent Address"] = ", ".join(p for p in parts if p)
+        if not result["Agent Address"]:
+            previous = await _address_texts(page, PREVIOUS_ADDRESS_SELECTOR, limit=1)
+            result["Agent Address"] = previous[0] if previous else ""
 
         if result["Agent Name"] or result["Phone Numbers"]:
             logger.info(
                 f"[EXTRACT] {result['Agent Name']!r} | "
-                f"{len(result['Phone Numbers'].split(' | ')) if result['Phone Numbers'] else 0} phones | "
+                f"{len(phones)} phones ({sum(1 for p in phones if p.get('carrier'))} with "
+                f"type/carrier/date) | "
                 f"{len(result['Emails'].split(' | ')) if result['Emails'] else 0} emails | "
                 f"{result['Mailing City']}, {result['Mailing State']} {result['Mailing Zip']}")
             return result
